@@ -56,7 +56,7 @@ test("range sizing uses effective content and the consuming tokenizer, with no h
   const invisible = structuredClone(blocks[0])
   const assistant = invisible.messages[1]
   if (assistant.info.role !== "assistant") throw new Error("Missing fixture assistant")
-  assistant.info.omitReasoning = true
+  assistant.info.omittedPartIDs = [invisible.messages[0].parts[0].id]
   assistant.parts = [{ ...invisible.messages[0].parts[0], type: "reasoning", text: " hidden".repeat(20000) }]
   assert.deepEqual(perTurnRange([invisible, blocks[1], blocks[2]], new Set(), 10000, FALLBACK_BASIS), [invisible, blocks[1], blocks[2]])
   const unicode = sizedTurns([1]).blocks[0]

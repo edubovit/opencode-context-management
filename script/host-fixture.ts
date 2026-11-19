@@ -11,7 +11,7 @@ import { OpenCode } from "@opencode/client"
 export type Wire = { model: string; messages: { role: string; content?: unknown; tool_calls?: unknown }[]; [key: string]: unknown }
 export type FakeUsage = { input: number; cached?: number; written?: number; output: number; reasoning?: number }
 export type RequestScope = { sessionID: string; parentID?: string }
-type Reply = string | { text: string; finish: "stop" | "length"; pause?: Promise<void> } | { tool: { name: string; input: Record<string, unknown> } } | { error: { status: number; message: string; code: string } }
+type Reply = string | { text: string; finish: "stop" | "length"; pause?: Promise<void> } | { tool: { name: string; input: Record<string, unknown>; reasoning?: string } } | { error: { status: number; message: string; code: string } }
 
 export async function fixture(executable = "opencode", destination?: string, options: { subagents?: boolean; keep?: number; plugin?: string } = {}) {
   const version = spawnSync(executable, ["--version"], { encoding: "utf8" })
@@ -59,7 +59,7 @@ export async function fixture(executable = "opencode", destination?: string, opt
     const text = (typeof custom === "object" ? "text" in custom ? custom.text : undefined : custom) ?? (editing ? (serialized.includes("EDIT_ONE") ? "EDIT_TWO: corrected saved summary" : "EDIT_ONE: clarified saved summary")
       : summary ? "Retained selected facts: ROOT_FACT; HEAD_FIXTURE and TAIL_FIXTURE were observed. Follow up with validation of the synthetic change."
       : "Fixture final response. ROOT_FACT retained.")
-    const delta = tool ? { reasoning_content: "REASONING_FIXTURE", tool_calls: [{ index: 0, id: `call_fixture_${requests.length}`, type: "function", function: { name: selectedTool?.name ?? "fixture_tool", arguments: selectedTool ? JSON.stringify(selectedTool.input) : lastText.includes("USAGE_TOOL") ? '{"small":true}' : "{}" } }] } : { content: text }
+    const delta = tool ? { reasoning_content: selectedTool?.reasoning ?? "REASONING_FIXTURE", tool_calls: [{ index: 0, id: `call_fixture_${requests.length}`, type: "function", function: { name: selectedTool?.name ?? "fixture_tool", arguments: selectedTool ? JSON.stringify(selectedTool.input) : lastText.includes("USAGE_TOOL") ? '{"small":true}' : "{}" } }] } : { content: text }
     res.writeHead(200, { "content-type": "text/event-stream" })
     for (const choice of [{ index: 0, delta, finish_reason: null }, { index: 0, delta: {}, finish_reason: tool ? "tool_calls" : typeof custom === "object" && "finish" in custom ? custom.finish : lastText.includes("TRUNCATE_FIXTURE") ? "length" : "stop" }]) {
       res.write(`data: ${JSON.stringify({ id: "chatcmpl_fixture", object: "chat.completion.chunk", created: 1, model: input.model, choices: [choice] })}\n\n`)
@@ -132,10 +132,18 @@ export async function fixture(executable = "opencode", destination?: string, opt
     await writeFile(path.join(root, "result.json"), JSON.stringify({ version: hostVersion, versions, result, ...status }, null, 2))
     if (!status.cleaned) throw new Error("Owned host did not stop cleanly")
   }
-  try { await until(() => url, "server ready") }
-  catch (error) { await close({ passed: false }); throw error }
-  const connect = () => OpenCode.make({ baseUrl: url, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } })
-  let client = connect()
+  const connect = async () => {
+    await until(() => url, "server ready")
+    const client = OpenCode.make({ baseUrl: url, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } })
+    await until(async () => {
+      const plugins = (await client.plugin.list({ location: { directory: project } })).data
+      const plugin = plugins.find(item => item.id === "context-manager")
+      if (plugin?.state.status === "failed") throw new Error(plugin.state.error)
+      return plugin?.state.status === "active"
+    }, "context-manager active at the fixture project")
+    return client
+  }
+  let client = await connect().catch(async error => { await close({ passed: false }); throw error })
   return {
     root, repo, project, get hostVersion() { return hostVersion! }, get client() { return client }, env, get url() { return url }, config, configPath, requests, calls, until, close,
     restart: async (nextExecutable = executable) => {
@@ -149,8 +157,7 @@ export async function fixture(executable = "opencode", destination?: string, opt
       versions.push(nextVersion)
       url = ""
       running = start()
-      await until(() => url, "restarted host")
-      client = connect()
+      client = await connect()
     },
     respond: (callback: typeof respond) => { respond = callback },
     usage: (callback: typeof usage) => { usage = callback },

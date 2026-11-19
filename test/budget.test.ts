@@ -141,6 +141,8 @@ test("model/variant/agent mismatches, failed replies and malformed usage cannot 
     (value: ReturnType<typeof reply>) => { value.model.variant = "high" },
     (value: ReturnType<typeof reply>) => { value.agent = "helper" },
     (value: ReturnType<typeof reply>) => { value.error = { type: "aborted", message: "Stopped" } },
+    (value: ReturnType<typeof reply>) => { value.finish = undefined },
+    (value: ReturnType<typeof reply>) => { value.finish = "error" },
     (value: ReturnType<typeof reply>) => { value.tokens = undefined },
     (value: ReturnType<typeof reply>) => { value.tokens!.input = -1 },
     (value: ReturnType<typeof reply>) => { value.tokens!.input = NaN },
@@ -187,6 +189,29 @@ test("scope hashing covers route/model/tokenizer configuration without persistin
   for (const secret of ["PRIVATE_CREDENTIAL", "Question", "System instructions"]) assert.ok(!saved.includes(secret))
   assert.throws(() => budgetStateSchema.parse({ ...pending, version: 99 }))
   assert.throws(() => budgetStateSchema.parse({ ...pending, pending: { ...pending.pending, units: [{ key: "corrupt", tokens: -1 }] } }))
+})
+
+test("stored hook metadata and system provenance are not billable text or cache unit identity", () => {
+  const hidden = { privateLabel: "PRIVATE_NOTE".repeat(500) }
+  const message = { ...prompt, metadata: hidden }
+  const instructions = [{ ...system[0], metadata: { experimental: { instructions: [hidden] } } }]
+  const units = budgetUnits([message], instructions, tools, FALLBACK_BASIS)
+  assert.deepEqual(units, budgetUnits([prompt], system, tools, FALLBACK_BASIS))
+  const request = recordRequest({ version: 2, scope: "scope" }, [{ ...user, metadata: hidden }], units, "policy")
+  assert.doesNotMatch(JSON.stringify(request), /PRIVATE_NOTE|Question/)
+  assert.deepEqual(message.metadata, hidden)
+})
+
+test("chronological tool declarations count schemas and removals without tokenizing opaque tool data", () => {
+  const tool = { name: "read", inputSchema: { type: "object" }, description: "Read visible data" }
+  const marker = (description: string, secret: string) => Message.make(Message.tools({ add: [{ type: "namespace", name: "fixture", tools: [{ ...tool, description, native: { fixture: secret } }] }], remove: ["old"] }))
+  const first = budgetUnits([marker(tool.description, "private")], [], {}, FALLBACK_BASIS).at(-1)!
+  const opaque = budgetUnits([marker(tool.description, "private".repeat(1000))], [], {}, FALLBACK_BASIS).at(-1)!
+  const long = budgetUnits([marker(tool.description.repeat(100), "private")], [], {}, FALLBACK_BASIS).at(-1)!
+  assert.ok(first.tokens > 0 && long.tokens > first.tokens)
+  assert.notEqual(opaque.key, first.key)
+  assert.equal(opaque.tokens, first.tokens)
+  assert.doesNotMatch(JSON.stringify([first, opaque, long]), /private|Read visible data/)
 })
 
 test("tokenizer upgrades exclude old usage until a fresh current-codec request is paired", () => {

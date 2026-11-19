@@ -13,7 +13,8 @@ for (const interrupted of [false, true]) test(`reasoning pruning retains the ${i
   assert.equal(retry.type, "assistant")
   const failed = structuredClone(retry)
   failed.id = "msg_failed_attempt"
-  failed.content = [{ type: "reasoning", text: "RETAIN_FAILED_REASONING", time: { created: 1, ...(interrupted ? {} : { completed: 2 }) } }, { type: "text", text: "RETAIN_FAILED_TEXT" }]
+  delete failed.finish
+  failed.content = [{ type: "text", text: "RETAIN_FAILED_TEXT" }, { type: "reasoning", text: "RETAIN_FAILED_REASONING", time: { created: 1, ...(interrupted ? {} : { completed: 2 }) } }]
   if (!interrupted) failed.error = { type: "provider.transport", message: "Synthetic websocket failure" }
   native.splice(native.indexOf(retry), 0, failed)
   const incoming = Message.make({ id: failed.id, role: "assistant", content: [{ type: "text", text: "EARLIER_HOOK_REDACTED_REASONING" }, { type: "text", text: "RETAIN_FAILED_TEXT" }] })

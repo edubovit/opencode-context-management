@@ -49,9 +49,11 @@ for (const encoding of ["o200k_base", "cl100k_base"] as const) test(`${encoding}
   assert.ok(tool.type === "tool" && tool.state.status === "completed")
   tool.state.content = [{ type: "text", text }]
   const toolIndex = fixture.canonical.findIndex(message => message.role === "tool")
-  const result = fixture.canonical[toolIndex].content[0]
+  const wrapper = fixture.canonical[toolIndex]
+  assert.ok(wrapper.role === "tool")
+  const result = wrapper.content[0]
   assert.ok(result.type === "tool-result")
-  fixture.canonical[toolIndex] = { ...fixture.canonical[toolIndex], content: [{ ...result, result: { type: "text", value: text } }] }
+  fixture.canonical[toolIndex] = { ...wrapper, content: [{ ...result, result: { type: "text", value: text } }] }
   const raw = activeMessages(transcriptView(fixture.session, fixture.native))
   const original = JSON.stringify([fixture.native, raw, fixture.canonical])
   const rule = bindPruneRule({ threshold: 100, head: 12, tail: 12 }, legacy)
@@ -103,6 +105,29 @@ test("token-budgeted ends retain original Unicode substrings without broken surr
   }
   const replacement = tokenEdges("� is original text " + "😀界".repeat(100), 10, 10, "o200k_base")
   assert.ok(replacement.head.startsWith("�"), "Do not strip a genuine replacement character from original text")
+})
+
+test("tokenizer uses canonical routing for aliases but keeps the selected alias as override and display identity", () => {
+  const alias = { providerID: "my-alias", modelID: "deployment" }
+  const selected = { ...model(), providerID: alias.providerID, id: alias.modelID, modelID: "gpt-4", canonical: "openai" }
+  const basis = tokenBasis(alias, selected, settings().tokenizer)
+  assert.deepEqual(basis, { ...alias, apiModelID: "gpt-4", source: "model-name mapping", encoding: "cl100k_base", library: TOKENIZER_ID })
+  const override = settings({ tokenizer: { overrides: { "my-alias/deployment": "o200k_base" } } }).tokenizer
+  assert.equal(tokenBasis(alias, selected, override).source, "configured override")
+  for (const providerID of ["openai", "github-copilot"]) {
+    const routed = { ...selected, providerID, canonical: "other" }
+    assert.equal(tokenBasis({ ...alias, providerID }, routed, settings().tokenizer).source, "fallback")
+  }
+  assert.equal(tokenBasis({ providerID: "not-github-copilot", modelID: "gpt-4" }, undefined, settings().tokenizer).source, "fallback")
+})
+
+test("reasoning-only completions are historical usage even without visible output", () => {
+  const raw = messages()
+  const last = raw.at(-1)!.info
+  assert.ok(last.role === "assistant")
+  last.tokens = { input: 10, output: 0, reasoning: 30, cache: { read: 40, write: 0 } }
+  assert.equal(lastReportedUsage(raw)?.messageID, last.id)
+  assert.equal(lastReportedUsage(raw)?.total, 80)
 })
 
 test("token pruning has a strict token threshold, bounded head/tail and net savings including notice/link", () => {

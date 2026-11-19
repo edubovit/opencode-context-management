@@ -44,7 +44,7 @@ export function messages(sessionID = "ses_test", count = 3): Envelope[] {
 }
 
 export function model(): Model {
-  return { id: "model", providerID: "test", modelID: "model", name: "Fixture model", limit: { context: 200000, output: 32000 }, variants: [{ id: "high", settings: { reasoningEffort: "high" } }] }
+  return { id: "model", providerID: "test", modelID: "model", name: "Fixture model", limit: { context: 200000, output: 32000 }, variants: [{ id: "high" }] }
 }
 
 export function fixtureHost() {

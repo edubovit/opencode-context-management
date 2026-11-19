@@ -19,8 +19,39 @@ export function retainsReasoning(message: Extract<SessionMessageInfo, { type: "a
   return message.content.some((part) => part.type === "reasoning" && (message.error || (part.time && part.time.completed === undefined)))
 }
 
-export function omitsReasoning(message: Extract<SessionMessageInfo, { type: "assistant" }>) {
-  return message.error !== undefined || message.content.some(part => part.type === "reasoning" && part.time !== undefined && part.time.completed === undefined)
+type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
+
+// Visibility only; native parts and their saved replay fingerprints remain intact.
+export function omittedContent(message: Assistant, model?: SessionInfo["model"]) {
+  const cut = message.error !== undefined || message.finish === undefined
+  const ran = (part: Assistant["content"][number]) => part.type === "tool" && (part.time.ran !== undefined || part.state.status === "completed")
+  const last = message.error && message.error.type !== "aborted"
+    ? message.content.findLastIndex(part => part.type === "tool" && !part.executed && ran(part)) : message.content.length - 1
+  const sameModel = !model || (message.model.providerID === model.providerID && message.model.id === model.id)
+  const omitted = new Set<Assistant["content"][number]>()
+  let followedByOutput = false
+  for (let i = message.content.length - 1; i >= 0; i--) {
+    const part = message.content[i]
+    if (i > last) omitted.add(part)
+    else if (part.type === "reasoning") {
+      if ((cut && !followedByOutput) || (!part.text && !(sameModel && part.native))) omitted.add(part)
+    } else if (part.type === "text") {
+      if (part.text.trim()) followedByOutput = true
+      else if (cut || !part.text) omitted.add(part)
+    } else if (cut && !ran(part) && !(part.state.status === "error" && part.state.error.type.startsWith("tool.input"))) omitted.add(part)
+    else followedByOutput = true
+  }
+  return omitted
+}
+
+function assistantVisibility(message: Assistant, target?: SessionInfo["model"]) {
+  const omitted = omittedContent(message, target)
+  const omittedPartIDs = message.content.flatMap((part, i) => omitted.has(part) ? [`${message.id}:${part.type === "tool" ? `tool:${part.id}` : i}`] : [])
+  const tail = message.content.at(-1)
+  return {
+    ...(omittedPartIDs.length ? { omittedPartIDs } : {}),
+    ...((message.error || !message.finish) && tail?.type === "text" && tail.native ? { stripNativePartID: `${message.id}:${message.content.length - 1}` } : {}),
+  }
 }
 
 export function sessionView(value: SessionInfo): Session {
@@ -37,13 +68,13 @@ export function sessionView(value: SessionInfo): Session {
 export function modelView(value: ModelInfo): Model {
   return {
     id: value.id, providerID: value.providerID, name: value.name,
-    modelID: value.modelID, package: value.package,
+    modelID: value.modelID, package: value.package, ...(value.canonical ? { canonical: value.canonical } : {}),
     limit: { context: value.limit.context, output: value.limit.output, ...(value.limit.input ? { input: value.limit.input } : {}) },
-    variants: value.variants,
+    variants: value.variants.map(({ id }) => ({ id })),
   }
 }
 
-export function transcriptView(session: SessionInfo, messages: readonly SessionMessageInfo[]): Envelope[] {
+export function transcriptView(session: SessionInfo, messages: readonly SessionMessageInfo[], target = session.model): Envelope[] {
   return messages.map((message) => {
     const base = { id: message.id, sessionID: session.id, agent: session.agent ?? "build", kind: message.type, sourceHash: hash(sourceMessage(message)), time: { created: message.time.created } }
     const model = session.model ?? { providerID: "", id: "" }
@@ -69,7 +100,7 @@ export function transcriptView(session: SessionInfo, messages: readonly SessionM
         time: { created: message.time.created, completed: message.time.completed ?? undefined }, finish: message.finish ?? undefined,
         error: message.error ?? undefined, tokens: message.tokens ?? zero(), cost: message.cost ?? 0,
         ...(retainsReasoning(message) ? { retainReasoning: true as const } : {}),
-        ...(omitsReasoning(message) ? { omitReasoning: true as const } : {}),
+        ...assistantVisibility(message, target),
       },
       parts: message.content.map((content, index): Part => {
         if (content.type !== "tool") {

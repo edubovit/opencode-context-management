@@ -73,7 +73,7 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
   assert.equal(hash((await info(id)).metadata?.[KEY]), beforePolicy, "staging keeps redo state")
   await test.client.session.revert.clear({ sessionID: id })
   await test.client.session.wait({ sessionID: id })
-  assert.equal(hash((await value.load()).blocks), hash(before.blocks))
+  assert.deepEqual((await value.load()).blocks, before.blocks, `${label}: redo restores full blocks`)
   const redone = await native(id)
   assert.deepEqual(redone.filter((message) => beforeNative.some((old) => old.id === message.id)), beforeNative)
   assert.ok(redone.filter((message) => !beforeNative.some((old) => old.id === message.id)).every((message) => message.type === "idle"))
@@ -85,7 +85,7 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
     assert.deepEqual(meaning((await value.load()).blocks), meaning(expected))
     await test.client.session.revert.clear({ sessionID: id })
     await test.client.session.wait({ sessionID: id })
-    assert.equal(hash((await value.load()).blocks), hash(before.blocks))
+    assert.deepEqual((await value.load()).blocks, before.blocks, `${label}: redo after restart restores full blocks`)
     await stage()
   }
   const edited = `TURN_${String(cut).padStart(2, "0")}_EDITED`
@@ -160,7 +160,28 @@ try {
   await summarize(parent, 0, 3)
   const original = hash({ info: await info(parent.sessionID), native: await native(parent.sessionID) })
   const fork = await test.client.session.fork({ sessionID: parent.sessionID })
-  await probe(await controller(fork.id), "fork-saved-turn-ends", 8)
+  const child = await controller(fork.id)
+  const copied = await native(fork.id)
+  const inherited = await child.load()
+  const boundary = copied.filter(message => message.type === "user")[7].id
+  await test.client.session.revert.stage({ sessionID: fork.id, messageID: boundary, files: false })
+  assert.deepEqual(await native(fork.id), copied)
+  assert.equal(requests(fork.id).length, 0)
+  await test.client.session.revert.clear({ sessionID: fork.id })
+  await test.client.session.wait({ sessionID: fork.id })
+  const awake = await native(fork.id)
+  assert.deepEqual(awake.slice(0, copied.length), copied)
+  const appended = awake.slice(copied.length).filter(message => message.type !== "idle")
+  assert.deepEqual(appended.map(message => message.type), ["synthetic", "assistant"])
+  const notice = appended[0]
+  assert.ok(notice.type === "synthetic" && notice.text.startsWith("<fork-notice>"))
+  assert.equal(requests(fork.id).length, 1)
+  assert.ok(JSON.stringify(requests(fork.id)[0].wire.messages).includes(JSON.stringify(notice.text).slice(1, -1)))
+  const settled = await child.load()
+  assert.deepEqual(settled.policy, inherited.policy)
+  assert.deepEqual(settled.blocks.slice(0, -1), inherited.blocks)
+  assert.deepEqual(settled.blocks.at(-1)?.sourceIDs, appended.map(message => message.id))
+  await probe(child, "fork-saved-turn-ends", 8)
   assert.equal(hash({ info: await info(parent.sessionID), native: await native(parent.sessionID) }), original)
 
   if (process.argv.includes("--tui")) {

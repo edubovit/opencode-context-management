@@ -47,9 +47,9 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     const state = await auto.state(sessionID)
     return state.pause ? state.pause.phase === "manual" : host.idle(sessionID)
   }
-  const ownJob = async (sessionID: string, jobID: string) => {
+  const ownJob = async (sessionID: string, jobID: string, forRemoval = false) => {
     await requireSession(sessionID)
-    if (!adapter.owns(jobID, sessionID)) throw new Error("Helper does not belong to this session or plugin generation")
+    if (!adapter.owns(jobID, sessionID, forRemoval)) throw new Error("Helper does not belong to this session or plugin generation")
   }
   const attempt = async <T>(reject: (message: string) => unknown, run: () => Promise<T>): Promise<T> => {
     try { return JSON.parse(JSON.stringify(await run())) as T }
@@ -138,7 +138,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       finally { call.signal.removeEventListener("abort", abort); if (call.signal.aborted) await host.remove(jobID).catch(() => {}) }
     }),
     abortJob: ({ sessionID, jobID }, call) => attempt((message) => call.error("rejected", message, null), async () => { await ownJob(sessionID, jobID); await host.abort(jobID); return null }),
-    removeJob: ({ sessionID, jobID }, call) => attempt((message) => call.error("rejected", message, null), async () => { await ownJob(sessionID, jobID); await host.remove(jobID); progress.delete(jobID); return null }),
+    removeJob: ({ sessionID, jobID }, call) => attempt((message) => call.error("rejected", message, null), async () => { await ownJob(sessionID, jobID, true); await host.remove(jobID); progress.delete(jobID); return null }),
     dump: ({ sessionID }, call) => attempt((message) => call.error("rejected", message, null), async () => { await requireSession(sessionID); return new Controller(host, sessionID, config, store).dump(ctx.app.version) }),
   })
   await ctx.agent.transform((agents) => {
@@ -159,22 +159,30 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     if (helper) {
       event.system = [{ type: "text", text: event.agent === EDIT_AGENT ? SUMMARY_EDIT_SYSTEM : SUMMARIZER_SYSTEM }]
       event.tools = {}
+      event.messages = event.messages.flatMap<typeof event.messages[number]>(message => {
+        if (message.role !== "system" || !message.tools) return [message]
+        const { tools: _, ...rest } = message
+        return rest.content.length || rest.metadata !== undefined || rest.id !== undefined ? [rest] : []
+      })
     }
     const native = await ctx.session.context({ sessionID: event.sessionID })
-    const raw = transcriptView(current, native)
+    const raw = transcriptView(current, native, event.model)
     const incoming = [...event.messages]
     if (!gate || (helper && adapter.manualJob(event.sessionID))) {
-      event.messages = projectRequest(native, raw, incoming, readPolicy(sessionView(current)))
+      event.messages = projectRequest(native, raw, incoming, currentPolicy, event.model)
       return
     }
     const model = (await ctx.model.list()).data.find((entry) => entry.id === event.model.id && entry.providerID === event.model.providerID)
     const choice = { providerID: event.model.providerID, modelID: event.model.id, variant: event.model.variant }
     const basis = tokenBasis(choice, model && modelView(model), config.tokenizer)
     const provider = (await ctx.provider.get({ providerID: event.model.providerID })).data
-    const definition = (value: { package?: string; settings?: unknown; headers?: unknown; body?: unknown; compatibility?: unknown } | undefined) => value && ({ package: value.package, settings: value.settings, headers: value.headers, body: value.body, compatibility: value.compatibility })
+    const changes = incoming.flatMap((message, index) => message.role === "system" && message.tools ? [[index, message.tools]] : [])
+    const toolUpdates = changes.length ? hash({ changes, tools: event.tools }) : undefined
+    const definition = (value: { canonical?: string; package?: string; settings?: unknown; headers?: unknown; body?: unknown; compatibility?: unknown } | undefined) => value && ({ canonical: value.canonical, package: value.package, settings: value.settings, headers: value.headers, body: value.body, compatibility: value.compatibility })
     const requestScope = (selected: typeof model, configured: typeof provider) => budgetScope({ model: event.model, agent: event.agent }, basis, {
-      historyEpoch: currentPolicy.epoch,
-      provider: { ...definition(configured), integrationID: configured.integrationID }, model: { ...definition(selected), modelID: selected?.modelID, variant: selected?.variants.find((variant) => variant.id === event.model.variant) },
+      hostVersion: ctx.app.version, historyEpoch: currentPolicy.epoch, toolUpdates,
+      provider: { ...definition(configured), integrationID: configured.integrationID },
+      model: { ...definition(selected), modelID: selected?.modelID, capabilities: selected?.capabilities, variant: selected?.variants.find((variant) => variant.id !== "default" && variant.id === event.model.variant) },
       overrides: Object.fromEntries(Object.entries(event.options).filter(([key]) => key !== "maxTokens")),
     })
     const scope = requestScope(model, provider)
@@ -187,7 +195,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     let projected: { key: string; messages: ReturnType<typeof projectRequest>; units?: ReturnType<typeof budgetUnits>; history?: string } | undefined
     const request = (policy: ReturnType<typeof readPolicy>) => {
       const key = hash(policy)
-      if (projected?.key !== key) projected = { key, messages: projectRequest(native, raw, incoming, policy) }
+      if (projected?.key !== key) projected = { key, messages: projectRequest(native, raw, incoming, policy, event.model) }
       return projected
     }
     const effectiveHash = (policy: ReturnType<typeof readPolicy>) => {
@@ -240,8 +248,9 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
   await ctx.session.hook("generate", (event) => context(event, false))
   await ctx.session.hook("compaction", () => { throw new Error("Context manager owns compaction. Set compaction.auto to false and use /context-manager, not native /compact.") })
   await ctx.tool.hook("execute.after", async (event) => {
-    if (event.status !== "completed") return
+    if (event.status !== "completed" || event.result.metadata?.truncated === true) return
     const content = typeof event.result.content === "string" ? [{ type: "text" as const, text: event.result.content }] : event.result.content ?? []
+    if (!content.length) return
     const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n\n")
     if (spills(text, config.spill)) {
       const outputPath = await store.spill(text)
@@ -264,7 +273,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       if (event.type === "session.moved") { auto.cancel(event.data.sessionID); await adapter.moved(event.data.sessionID).catch((error: unknown) => console.error("Context manager moved-session helper cleanup:", errorMessage(error))) }
       if (event.type === "session.deleted") {
         auto.cancel(event.data.sessionID)
-        adapter.deleted(event.data.sessionID)
+        await adapter.deleted(event.data.sessionID).catch((error: unknown) => console.error("Context manager deleted-session helper cleanup:", errorMessage(error)))
         for (const [id, live] of progress) if (id === event.data.sessionID || live.owner === event.data.sessionID) progress.delete(id)
       }
     }

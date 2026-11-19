@@ -42,8 +42,8 @@ async function setup(t: { after(fn: () => Promise<void>): void }, width = 140, h
   let inputMode = "context-manager"
   const [theme, setTheme] = createSignal(themeFixture())
   const api = {
-    app: { version: "2.2.5" }, keymap: { mode: { current: () => inputMode, push: () => () => {} } },
-    get theme() { return theme() },
+    app: { version: "2.3.2" }, keymap: { mode: { current: () => inputMode, push: () => () => {} } },
+    theme: new Proxy(theme(), { get: (_, key) => Reflect.get(theme(), key) }),
     ui: { toast: { show: () => {} }, router: { navigate: (route: { type: string }) => { navigations.push(route.type) } } },
   } as unknown as InspectorUI
   const screen = await testRender(() => <Inspector api={api} controller={controller} sessionID={data.session.id} />, { width, height })
@@ -377,7 +377,7 @@ for (const width of [80, 60]) test(`shell-led range summarizes and restores at $
   assert.equal(JSON.stringify(view.data.messages), original)
 })
 
-for (const width of [80, 60]) test(`reasoning pruning uses ordinary status for failed attempts at ${width} columns`, async (t) => {
+for (const width of [80, 60]) test(`reasoning pruning keeps ordinary status and shows protected reasoning in Content at ${width} columns`, async (t) => {
   const view = await setup(t, width, 24, ({ data, host }) => {
     const { session, native } = nativeFixture()
     for (const message of native) if (message.type === "assistant" && ["msg_a0", "msg_a2"].includes(message.id))
@@ -405,6 +405,8 @@ for (const width of [80, 60]) test(`reasoning pruning uses ordinary status for f
   assert.ok(loaded.blocks.every((block) => block.reasonPruned))
   assert.ok(loaded.blocks[0].messages.some((message) => message.parts.some((part) => part.type === "reasoning")))
   assert.ok(loaded.blocks[1].messages.every((message) => message.parts.every((part) => part.type !== "reasoning")))
+  assert.equal(stats(0), stats(1))
+  assert.match(stats(0), /reasoning removed/)
   assert.doesNotMatch(view.frame(), /Reasoning blocked|Partially pruned/)
   await view.controller.deleteRanges([loaded.blocks[0].sourceIDs])
   await view.type("f")
@@ -413,7 +415,12 @@ for (const width of [80, 60]) test(`reasoning pruning uses ordinary status for f
   await view.controller.restoreRanges([loaded.blocks[0].sourceIDs])
   await view.type("f")
   await view.until(() => !view.frame().includes("DELETED"))
+  assert.equal(stats(0), stats(1))
   assert.doesNotMatch(stats(0), /Reasoning blocked|Partially pruned/)
+  await view.type("vv")
+  const content = () => (view.screen.renderer.root.findDescendantById("cm-diagnostics") as TextRenderable | undefined)?.plainText ?? ""
+  await view.until(() => content().includes("REASON_0"))
+  assert.doesNotMatch(content(), /REASON_1/)
 })
 
 for (const width of [80, 60]) test(`Delete removes a range and Ctrl+E immediately restores it at ${width} columns`, async (t) => {
@@ -1072,7 +1079,7 @@ test("failed projection reports source mismatch without advertising removed reco
   assert.equal(readPolicy(data.session).operations.length, 1)
 })
 
-test("getter-backed theme switches update mounted text and dialog surfaces without resetting selection", async (t) => {
+test("a stable live theme updates mounted text and dialog surfaces without resetting selection", async (t) => {
   const { state, control } = pausedControl()
   state.pause = undefined
   const view = await setup(t, 80, 24, ({ host }) => { host.auto = control })

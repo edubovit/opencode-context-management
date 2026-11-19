@@ -1,4 +1,4 @@
-import type { ContentPart, Message } from "@opencode/ai"
+import type { ContentPart, Message, ToolEntry } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { z } from "zod"
 import { hash } from "./fingerprint.ts"
@@ -48,10 +48,16 @@ function partUnit(part: ContentPart, id: string, basis: TokenBasis): BudgetUnit 
 }
 
 export function budgetUnits(messages: readonly Message[], system: readonly { text: string }[], tools: Record<string, unknown>, basis: TokenBasis): BudgetUnit[] {
+  const declaration = (entry: ToolEntry): unknown => entry.type === "namespace"
+    ? { name: entry.name, description: entry.description, tools: entry.tools.map(declaration) }
+    : { name: entry.name, description: entry.description, inputSchema: entry.inputSchema, freeform: entry.freeform }
   return [
     unit("system", "", system.map((part) => part.text), system.map((part) => part.text).join("\n\n"), basis),
     unit("tools", "", tools, JSON.stringify(tools), basis),
-    ...messages.flatMap((message) => message.content.map((part) => partUnit(part, message.id ?? "", basis))),
+    ...messages.flatMap((message) => [
+      ...(message.role === "system" && message.tools ? [unit("tool-update", message.id ?? "", message.tools, JSON.stringify({ add: message.tools.add.map(declaration), remove: message.tools.remove }), basis)] : []),
+      ...message.content.map((part) => partUnit(part, message.id ?? "", basis)),
+    ]),
   ]
 }
 
@@ -67,7 +73,7 @@ function matches(saved: z.infer<typeof prefixSchema>, native: readonly SessionMe
 }
 
 function reported(message: Assistant, identity: BudgetIdentity) {
-  if (message.error || message.time.completed === undefined || !message.tokens || message.agent !== identity.agent ||
+  if (message.error || !message.finish || message.finish === "error" || message.time.completed === undefined || !message.tokens || message.agent !== identity.agent ||
       message.model.providerID !== identity.model.providerID || message.model.id !== identity.model.id ||
       (message.model.variant ?? "default") !== (identity.model.variant ?? "default")) return
   const values = [message.tokens.input, message.tokens.cache.read, message.tokens.cache.write, message.tokens.output, message.tokens.reasoning]
@@ -111,8 +117,8 @@ export function prepareBudget(identity: BudgetIdentity, native: readonly Session
     const resultIDs = new Set(native.slice(index).flatMap((message) => message.type === "assistant" ? message.content.flatMap((part) => part.type === "tool" ? [part.id] : []) : []))
     const earlierTools = new Set(native.slice(0, index).flatMap((message) => message.type === "assistant" ? message.content.flatMap((part) => part.type === "tool" ? [part.id] : []) : []))
     const baseline = (reference?.messages ?? current).filter((message) => message.role !== "system" && (message.id ? before.has(message.id) : message.role === "tool" && message.content.every((part) => part.type === "tool-result" && earlierTools.has(part.id))))
-      .map((message) => ({ ...message, content: message.content.filter((part) => part.type !== "tool-result" || !resultIDs.has(part.id)) }))
-    const units = budgetUnits(baseline, system, tools, basis)
+    const units = [...budgetUnits([], system, tools, basis), ...baseline.flatMap(message => message.content.flatMap(part =>
+      part.type === "tool-result" && resultIDs.has(part.id) ? [] : [partUnit(part, message.id ?? "", basis)]))]
     state.anchor = { reportID: response.id, prefix: prefix(native.slice(0, index + 1)), policy: reference?.policy ?? policy, units, ...usage, inputLocal: Math.max(1, localTokens(units) - localTokens(outputUnits(response, basis))), matched: false }
   }
   delete state.pending

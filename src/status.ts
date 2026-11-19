@@ -1,4 +1,5 @@
 import { hash, toolText, turns, type Block, type Envelope } from "./context.ts"
+import { visibleParts } from "./model.ts"
 import { chars, pruneText, type PruneRule } from "./text.ts"
 import { FALLBACK_BASIS, tokenCount, type TokenBasis } from "./tokens.ts"
 
@@ -13,7 +14,7 @@ export function toolStatus(blocks: Block[], rule: PruneRule, basis: TokenBasis =
     if (block.summaryID) result.summaries++
     if (block.kind === "deleted") result.deletions++
     if (block.kind === "turn" && block.pruning?.length) result.prunings++
-    for (const message of block.messages) for (const part of message.parts) {
+    for (const message of block.messages) for (const part of visibleParts(message)) {
       if (part.type !== "tool") continue
       result.total++
       const prior = block.pruned && Object.hasOwn(block.pruned, part.id) ? block.pruned[part.id] : undefined

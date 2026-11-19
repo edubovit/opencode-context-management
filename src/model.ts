@@ -2,7 +2,7 @@ import type { ModelInfo, SessionInfo, SessionMessageInfo } from "@opencode/clien
 
 export type ModelChoice = { providerID: string; modelID: string; variant?: string }
 export type Usage = { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
-export type Model = Pick<ModelInfo, "id" | "providerID" | "modelID" | "name" | "package" | "limit" | "variants">
+export type Model = Pick<ModelInfo, "id" | "providerID" | "canonical" | "modelID" | "name" | "package" | "limit"> & { variants: { id: string }[] }
 export type Session = Pick<SessionInfo, "id" | "parentID" | "model" | "revert" | "location" | "title" | "time"> & { metadata?: Record<string, unknown> }
 type MessageBase = {
   id: string; sessionID: string; agent: string; time: { created: number; completed?: number }
@@ -11,7 +11,7 @@ type MessageBase = {
 export type UserMessage = MessageBase & { role: "user"; model: ModelChoice }
 export type AssistantMessage = MessageBase & {
   role: "assistant"; providerID: string; modelID: string
-  finish?: string; error?: unknown; retainReasoning?: true; omitReasoning?: true; shell?: { settled: boolean; background: boolean }; tokens: Usage; cost: number
+  finish?: string; error?: unknown; retainReasoning?: true; omittedPartIDs?: string[]; stripNativePartID?: string; shell?: { settled: boolean; background: boolean }; tokens: Usage; cost: number
 }
 export type Message = UserMessage | AssistantMessage
 export type Envelope = { info: Message; parts: Part[] }
@@ -30,10 +30,21 @@ export type Part = ToolPart | FilePart
   | (PartBase & { type: "context"; text: string; category: "system" | "skill" | "synthetic" | "shell" | "control" })
 
 export function visibleParts(message: Envelope) {
-  return message.info.role === "assistant" && message.info.omitReasoning
-    ? message.parts.filter(part => part.type !== "reasoning") : message.parts
+  if (message.info.role !== "assistant") return message.parts
+  const { omittedPartIDs, stripNativePartID } = message.info
+  if (!omittedPartIDs && !stripNativePartID) return message.parts
+  const omitted = new Set(omittedPartIDs)
+  return message.parts.filter(part => !omitted.has(part.id)).map(part => {
+    if (part.id !== stripNativePartID) return part
+    const { metadata: _, ...rest } = part
+    return rest
+  })
 }
 
 export function effectiveMessages(messages: Envelope[]): Envelope[] {
-  return messages.map(message => ({ ...message, parts: visibleParts(message) }))
+  return messages.map(message => {
+    if (message.info.role === "user") return message
+    const { omittedPartIDs: _, stripNativePartID: __, ...info } = message.info
+    return { info, parts: visibleParts(message) }
+  })
 }

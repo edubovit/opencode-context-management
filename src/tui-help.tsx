@@ -24,7 +24,8 @@ c configures actions for selected ranges.
 In configuration: arrows choose, Space toggles, Enter runs.
 m/t selects the summary model/effort, also from the main view.
 Reasoning combines with one tool mode. Tool deletion requires reasoning removal.
-Reasoning pruning leaves failed/interrupted attempts untouched and prunes safe reasoning.
+Reasoning pruning skips protected reasoning in failed/interrupted attempts.
+Some of that reasoning can still reach the model after pruning.
 Summaries and Delete are standalone modes. Parallel summaries apply together.
 Summary options: Isolated (head included) sends preceding context + selection;
 Isolated (total) sends selection only. Both omit runtime/later background.

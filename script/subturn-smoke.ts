@@ -2,9 +2,9 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
-import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
+import { isSessionNotFoundError, type SessionInfo, type SessionMessageInfo } from "@opencode/client"
 import { inputBudget } from "../src/auto-state.ts"
-import { KEY, settings } from "../src/config.ts"
+import { AGENT, KEY, settings } from "../src/config.ts"
 import { historyHash, type Block } from "../src/context.ts"
 import { remoteHost } from "../src/control.ts"
 import { Controller } from "../src/controller.ts"
@@ -67,7 +67,7 @@ async function create(title: string) {
 }
 
 async function wait(sessionID: string) {
-  await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(90000) })
+  await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(90000) })
   assert.equal((await test.client.session.get({ sessionID })).outcome, "succeeded")
 }
 
@@ -75,6 +75,27 @@ function selectedRange(wire: Wire) {
   const match = JSON.stringify(wire.messages).match(/<selected_range_([^>]+)>([\s\S]*?)<\/selected_range_\1>/)
   assert.ok(match, "Helper must receive an explicitly delimited selected range")
   return { id: match[1], text: match[2] }
+}
+
+async function summaryRequest(owner: SessionInfo, start: number) {
+  const others = test.calls.slice(start).filter(call => call.scope.sessionID !== owner.id)
+  assert.equal(others.length, 1, "Exactly one non-owner provider request must produce this summary")
+  const [call] = others
+  assert.ok(call.scope.sessionID, "The provider request must carry the helper's session ID")
+  const helper = await test.client.session.get({ sessionID: call.scope.sessionID })
+  assert.equal(helper.id, call.scope.sessionID)
+  assert.equal(helper.agent, AGENT)
+  assert.equal(helper.metadata?.context_manager_job, true)
+  assert.equal(helper.metadata?.context_manager_edit, false)
+  assert.equal(helper.parentID, undefined)
+  assert.equal(call.scope.parentID, undefined)
+  assert.deepEqual(helper.location, owner.location)
+  assert.equal(call.wire.tools, undefined)
+  return call
+}
+
+async function assertRemoved(sessionID: string) {
+  await assert.rejects(test.client.session.get({ sessionID }), isSessionNotFoundError, `Expected helper ${sessionID} to be deleted`)
 }
 
 function sourceTools(messages: readonly SessionMessageInfo[]) {
@@ -148,7 +169,7 @@ async function manual() {
   await disconnect(initial)
   await test.client.session.remove({ sessionID: empty.id })
   sessions.delete(empty.id)
-  const session = await test.client.session.import({ info: empty, messages, location: { directory: test.project } })
+  const session = await test.client.experimental.session.import({ info: empty, messages, location: { directory: test.project } })
   sessions.add(session.id)
   let connection = await inspect(session.id)
   let controller = connection.controller
@@ -160,9 +181,8 @@ async function manual() {
   assert.equal(before.blocks[0].closed, true)
   assert.ok(contentTokens(before.blocks[0].messages, basis) > controller.config.subturns.minSplitTokens)
   const mainCalls = () => test.calls.filter(call => call.scope.sessionID === session.id)
-  const helpers = () => test.calls.filter(call => call.scope.parentID === session.id)
   const summary = "SUBTURN_MANUAL_SELECTED_SUMMARY: Only the selected first subturn was summarized."
-  test.respond((_wire, scope) => scope.parentID === session.id ? summary : scope.sessionID === session.id ? "SUBTURN_MANUAL_PROBE_REPLY" : undefined)
+  test.respond((wire, scope) => scope.sessionID === session.id ? "SUBTURN_MANUAL_PROBE_REPLY" : JSON.stringify(wire.messages.at(-1)).includes("<selected_range_") ? summary : undefined)
   test.usage(() => ({ input: 1000, output: 20 }))
   const probe = async () => {
     const start = mainCalls().length
@@ -210,15 +230,19 @@ async function manual() {
   checks.push("manual: native multi-tool batches stay indivisible; count reduction, merge and re-split persist through real RPC without model calls or history/wire changes")
 
   const selected = regrouped.blocks[0].sourceIDs
+  const beforeSummary = test.calls.length
   const draft = await controller.summarize("brief", selected)
   assert.deepEqual(draft.operation.sourceIDs, selected)
-  assert.equal(helpers().length, 1)
-  const range = selectedRange(helpers()[0].wire)
+  const helper = await summaryRequest(session, beforeSummary)
+  assert.equal(helper.scope.sessionID, draft.jobID)
+  const range = selectedRange(helper.wire)
   for (const id of selected) assert.ok(range.text.includes(id))
   for (const id of regrouped.blocks.slice(1).flatMap(block => block.sourceIDs)) assert.ok(!range.text.includes(id), "Unselected subturn must stay outside the selected range")
-  assert.equal(helpers()[0].wire.tools, undefined)
   await controller.applyOperations([draft.operation], draft)
   await controller.discard()
+  await assertRemoved(draft.jobID)
+  assert.equal(test.calls.length, beforeSummary + 1, "Finishing the standalone helper must not trigger an owner request")
+  assert.deepEqual(await test.client.session.context({ sessionID: session.id }), raw, "Helper completion must not report into the owner")
   const summarized = await controller.load()
   assert.equal(summarized.blocks[0].kind, "brief")
   assert.deepEqual(summarized.blocks.slice(1), regrouped.blocks.slice(1))
@@ -251,7 +275,7 @@ async function manual() {
   assert.deepEqual(continued.filter(message => raw.some(prior => prior.id === message.id)), raw)
   assert.deepEqual(continued.filter(message => message.type === "user").map(message => message.id), [raw.find(message => message.type === "user")!.id, admission.id])
   checks.push("manual: first-subturn-only summary, untouched siblings, expansion retaining grouping, exact restored wire, cold restart and genuine same-model continuation")
-  evidence.push({ scenario: "manual", requested, actual, tokens: regrouped.blocks.map(block => contentTokens(block.messages, basis)), grouping: regrouped.blocks.map(block => block.sourceIDs), helperRequests: helpers().length, policyVersion: savedPolicy.version })
+  evidence.push({ scenario: "manual", requested, actual, tokens: regrouped.blocks.map(block => contentTokens(block.messages, basis)), grouping: regrouped.blocks.map(block => block.sourceIDs), helperID: draft.jobID, helperRequests: test.calls.filter(call => call.scope.sessionID === draft.jobID).length, policyVersion: savedPolicy.version })
   await disconnect(connection)
 }
 
@@ -270,7 +294,6 @@ async function automatic(name: string, userTokens: number, batches: number, padd
   const { threshold } = inputBudget(model, config.autocompaction.headroom)
   const highInput = threshold - 5000
   const mainCalls = () => test.calls.filter(call => call.scope.sessionID === session.id)
-  const helpers = () => test.calls.filter(call => call.scope.parentID === session.id)
   const summary = padded(`SUBTURN_${name}_SUMMARY`, 2500, initial.tokenizer)
   const text = padded(`SUBTURN_${name}_ORIGINAL_USER`, userTokens, initial.tokenizer)
   const warnings: { sessionID: string; pauseID: string; message: string }[] = []
@@ -286,14 +309,16 @@ async function automatic(name: string, userTokens: number, batches: number, padd
     assert.equal(connected.value?.type, "server.connected", "Warning subscription must be connected before execution")
     await events.return?.()
     if (fallback && terminalChecks) warningTerminal = await terminalChecks.watchFallbackToast(test, controller, executable)
+    let helperID: string | undefined
     test.respond((_wire, scope) => {
-      if (scope.parentID === session.id) return summary
+      if (scope.sessionID === helperID) return summary
       if (scope.sessionID !== session.id) return undefined
       const count = mainCalls().length
       return count <= batches ? { tool: { name: "subturn_fixture", input: { marker: `SUBTURN_${name}_RESULT_${count}`, padding } } } : `SUBTURN_${name}_FINAL`
     })
     test.usage((_wire, scope) => ({ input: scope.sessionID === session.id && mainCalls().length === batches ? highInput : 1000, output: 20 }))
     barrier = test.parallel(2)
+    const start = test.calls.length
     const admission = await test.client.session.prompt({ sessionID: session.id, text })
     await test.until(() => barrier!.count() === 1, `${name}: first summary held`)
     const held = await controller.load()
@@ -305,7 +330,8 @@ async function automatic(name: string, userTokens: number, batches: number, padd
     assert.equal(pause.accounting?.source, "provider-matched")
     assert.equal(pause.accounting?.reported?.input, highInput)
     assert.equal(mainCalls().length, batches, "The pending continuation must not dispatch while its helper is held")
-    assert.equal(helpers().length, 1)
+    const helper = await summaryRequest(session, start)
+    helperID = helper.scope.sessionID
     assert.deepEqual(raw.filter(message => message.type === "user").map(message => ({ id: message.id, text: message.text })), [{ id: admission.id, text }])
     assert.equal(raw.filter(message => message.type === "synthetic" || message.type === "idle" || message.type === "compaction").length, 0, "This is one genuinely unfinished user/tool execution, without synthetic admissions")
     assert.equal(sourceTools(raw).length, batches)
@@ -335,7 +361,7 @@ async function automatic(name: string, userTokens: number, batches: number, padd
       assert.equal(warnings.length, 0)
     }
     const selected = fallback ? [admission.id] : held.blocks[0].sourceIDs
-    const range = selectedRange(helpers()[0].wire)
+    const range = selectedRange(helper.wire)
     if (fallback) assert.equal(range.id, "last_resort")
     for (const id of selected) assert.ok(range.text.includes(id), `Selected source missing: ${id}`)
     for (const message of raw.filter(message => !selected.includes(message.id))) assert.ok(!range.text.includes(message.id), `Unselected source leaked into summary range: ${message.id}`)
@@ -354,7 +380,9 @@ async function automatic(name: string, userTokens: number, batches: number, padd
     assert.equal(summaries[0].checkpoint, fallback ? true : undefined)
     assert.equal(after.policy.operations.length, held.policy.operations.length + 1)
     assert.ok(after.runtime!.budget!.tokens <= threshold)
-    assert.equal(helpers().length, 1, "The in-band synthetic summary needs no size-review or fallback request")
+    await assertRemoved(helperID)
+    const helperRequests = test.calls.filter(call => call.scope.sessionID === helperID).length
+    assert.equal(helperRequests, 1, "The in-band synthetic summary needs no size-review or fallback request")
     assert.equal(test.calls.length, heldCalls + 1, "Exactly the original held continuation resumes after cleanup")
     assert.equal(mainCalls().length, batches + 1)
     const resumed = mainCalls().at(-1)!
@@ -375,7 +403,7 @@ async function automatic(name: string, userTokens: number, batches: number, padd
       assert.equal(warnings.length, 0, "Safe splitting must not emit the last-resort warning")
     } else assert.equal(warnings.length, 1, "Real last resort emits exactly one warning for its gate")
     checks.push(`${name}: ${fallback ? "one genuine last-resort warning and checkpoint" : "persisted safe split, first-subturn-only summary and protected last subturn without a last-resort warning"}; one original user/tool loop resumes once, preserving raw history and retained wire pairs`)
-    evidence.push({ scenario: name, total, selected, grouping: held.blocks.map(block => ({ ids: block.sourceIDs, tokens: contentTokens(block.messages, initial.tokenizer) })), helperRequests: helpers().length, mainRequests: mainCalls().length, warnings: warnings.length, reportedInput: highInput, forecast: pause.tokens, threshold })
+    evidence.push({ scenario: name, total, selected, grouping: held.blocks.map(block => ({ ids: block.sourceIDs, tokens: contentTokens(block.messages, initial.tokenizer) })), helperID, helperRequests, mainRequests: mainCalls().length, warnings: warnings.length, reportedInput: highInput, forecast: pause.tokens, threshold })
     completed = true
   } finally {
     barrier?.release()
@@ -409,7 +437,7 @@ try {
   for (const sessionID of sessions) {
     try {
       await test.client.session.interrupt({ sessionID, resume: false })
-      await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(10000) })
+      await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(10000) })
     } catch (error) { cleanupErrors.push(String(error)) }
   }
   for (const connection of connections) {

@@ -73,10 +73,35 @@ test("splitting uses the supplied main tokenizer, reduces infeasible counts and 
   assert.throws(() => splitOperation(f.blocks()[0], 2, basis, { minTokens: 10_000, minSplitTokens: 50_000 }), /at least|Cannot split/)
 })
 
+test("an old saved middle subturn summary over a now-omitted failure keeps its chronological slot and expands to no entries", () => {
+  const f = fixture()
+  const middle = f.native.find(message => message.id === "batch_1")!
+  assert.equal(middle.type, "assistant")
+  middle.error = { type: "provider.transport", message: "Synthetic stream failure" }
+  const tool = middle.content.find(part => part.type === "tool")!
+  tool.state = { status: "error", input: {}, error: { type: "tool.interrupted", message: "Never ran" } }
+  const raw = activeMessages(transcriptView(f.session, f.native))
+  const empty = emptyPolicy(f.session.id)
+  const split = append(empty, { ...operation("partition", project(raw, empty)), cuts: ["batch_0", "batch_1"] })
+  const subturn = project(raw, split)[1]
+  assert.deepEqual(subturn.sourceIDs, [middle.id])
+  const compact = append(split, { ...operation("brief", [subturn]), summary: "Approved middle" })
+  const incoming = f.canonical.filter(message => message.id !== middle.id && !(message.role === "tool" && message.content.some(part => part.id === tool.id)))
+  const next = projectRequest(f.native, raw, incoming, compact)
+  const right = incoming.findIndex(message => message.id === "batch_2")
+  assert.deepEqual(next.slice(0, right), incoming.slice(0, right))
+  assert.match(JSON.stringify(next[right + 1]), /Approved middle/)
+  assert.deepEqual(next.slice(right + 2), incoming.slice(right))
+  const restored = append(compact, operation("expand", [project(raw, compact)[1]]))
+  assert.deepEqual(projectRequest(f.native, raw, incoming, restored), incoming)
+  assert.throws(() => projectRequest(f.native, raw, [...incoming.slice(0, right), Message.system("Unowned chronological update"), ...incoming.slice(right)], compact), /Ambiguous/)
+  assert.throws(() => projectRequest(f.native.filter(message => message.id !== middle.id), raw, incoming, compact), /absent/)
+})
+
 test("structural canonical projection is an exact no-op including opaque provider state and missing pairs", () => {
   const f = fixture()
   f.partition()
-  const opaque = f.canonical.map(message => Message.make({ ...message, native: { provider: "opaque" }, providerMetadata: { fixture: { signed: true } } }))
+  const opaque = f.canonical.map(message => message.role === "assistant" ? Message.make({ ...message, providerMetadata: { fixture: { signed: true } } }) : message)
   for (const incoming of [opaque, opaque.filter(message => message.role !== "tool"), [Message.system("host-only context")]]) {
     const before = hash(incoming)
     const projected = projectRequest(f.native, f.raw, incoming, f.policy)

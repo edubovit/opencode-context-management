@@ -6,7 +6,7 @@ This is a source-based OpenCode V2 plugin, not a published npm package. Summariz
 
 ## Install
 
-Requires OpenCode **>=2.2.5 <3**, Node.js **22+**, and npm. Older OpenCode hosts are unsupported; existing saved plugin data remains supported.
+Requires OpenCode **>=2.3.2 <3**, Node.js **22+**, and npm. Upgrade OpenCode before updating the plugin. Existing saved plugin data remains supported.
 
 1. In the repository, install dependencies:
 
@@ -39,11 +39,11 @@ Requires OpenCode **>=2.2.5 <3**, Node.js **22+**, and npm. Older OpenCode hosts
 
 3. Open a session and run **`/context-manager`**, or choose **Context manager** from the command palette.
 
-**`compaction.auto: false` is required.** Native compaction runs before the plugin's context hook. The plugin does not rewrite your configuration and rejects native compaction while loaded; use its range actions instead of `/compact`. This setting does not disable the plugin's own automatic cleanup.
+**`compaction.auto: false` is required.** OpenCode checks for automatic compaction before the plugin sees the request. This setting disables the host's automatic checkpoints, background summaries and overflow recovery, not Context Manager's cleanup. Use `/context-manager`, not `/compact`: OpenCode can accept a manual compaction request, but the plugin blocks generation of a new native summary or provider checkpoint. Disabling native automation does not undo existing checkpoints.
 
 OpenCode watches plugin/config changes. Coordinate updates with active work; dependency updates require a service restart and terminal reconnect. If you develop the plugin, keep the live installation in a separate frozen clone. See [Contributing](docs/contributing/README.md).
 
-RPC supports remote connections, but installation and artifact delivery are not fully remote: source entrypoints must be available to the terminal, and exports/spills remain on the server. See [OpenCode plugin configuration](https://opencode.ai/v2/docs/build/plugins).
+RPC supports remote connections, but installation and artifact delivery are not fully remote: source entrypoints must be available to the terminal, and exports/spills remain on the server. See [OpenCode plugin configuration](https://opencode.ai/docs/build/plugins).
 
 ## Select and reduce context
 
@@ -67,7 +67,7 @@ Background subagents can finish after the primary agent becomes idle. Saved redu
 
 A range may start with completed direct shell input, shown as **SHELL** with its command/output. For a background shell, include its visible completion or subsequent user context; the omitted shell record alone is not a model-visible range. Running shells and native checkpoints remain protected. Expansion restores the original shell/completion placement without rerunning the command.
 
-OpenCode omits reasoning from failed or interrupted assistant attempts. The plugin does not reintroduce it into summaries, local counts or effective exports. Stored history and the fingerprint representation used by saved reductions remain intact. Current incoming text is never removed by guessing that it originated as reasoning. These turns use the normal **reasoning pruned** status.
+An interrupted attempt is not necessarily discarded. OpenCode can replay reasoning followed by visible output or a tool that ran, while omitting an unfinished tail. Context Manager preserves that distinction in summaries, local counts and effective exports without changing stored history or the fingerprints of saved reductions. Reasoning pruning does not remove visible text by guessing where it came from. These turns use the normal **reasoning pruned** status.
 
 Deleted ranges contribute no messages, placeholder text or local content tokens. They remain indivisible until restored. A wider deletion can contain prior summaries, pruning or deletions; an already-deleted-only selection is rejected without a write.
 
@@ -95,7 +95,7 @@ The batch screen shows:
 
 Counts marked **≈** use the helper model's local tokenizer mapping or configured fallback, not provider billing totals. Live counts cover generated output across the helper conversation, including size reviews, but exclude input text. Ready counts measure only the accepted draft. Stream fragments are joined before counting; estimates can adjust as text arrives. These counters stay in tokens even when local context totals are switched to characters. They are not completion percentages or ETAs. Providers can buffer output or omit reasoning. Missing updates do not prove an agent is stuck; a progress-read failure does not stop generation or authorize applying a draft.
 
-Helpers have no tools. Empty, failed, cancelled or incomplete output is rejected. If any assistant response to a helper prompt hits its output limit, a later successful continuation does not make it acceptable: the plugin neither assembles truncated chunks nor accepts only the continuation tail. An additional user or synthetic input before result extraction also rejects the result, including follow-ups admitted by an idle hook.
+Summary and edit helpers run in separate, tool-free sessions. They do not report completion to the main session or start another main-model request. Empty, failed, cancelled or incomplete output is rejected. If any assistant response to a helper prompt hits its output limit, a later successful continuation does not make it acceptable: the plugin neither assembles truncated chunks nor accepts only the continuation tail. An additional user or synthetic input before result extraction also rejects the result, including follow-ups admitted by an idle hook.
 
 ### Choose the helper's context
 
@@ -189,7 +189,7 @@ The guard uses compatible provider-reported usage plus estimated changes since t
 - **provider-unpaired:** conservative reconstruction without a captured request sample.
 - **local-fallback:** no compatible report; local estimates use the configured multiplier.
 
-Model, variant, agent, tokenizer, route and provider/model compatibility changes invalidate incompatible measurements and stale pauses. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
+Host upgrades and changes to the model, variant, agent, tokenizer, provider route or model capabilities invalidate incompatible measurements. A stale pause cannot authorize Resume. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
 
 These are forecasts, not exact provider counts. Images/PDFs use rough allowances; typed tool files are not counted as base64 prose. Genuine text/JSON/error payloads remain text-counted. Keep headroom: unknown overhead can prevent Resume even after substantial cleanup.
 

@@ -2,18 +2,20 @@ import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
-import { settings } from "../src/config.ts"
+import { AGENT, settings } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { fixture } from "./host-fixture.ts"
 import { tokenCount } from "../src/tokens.ts"
+import { deferred } from "../test/async.ts"
 
 const test = await fixture(process.argv[2], undefined, { subagents: true, keep: 300 })
 const checks: string[] = []
 const roots: string[] = []
 const leaves = new Map<string, number>()
-const launches = new Map<string, { background: boolean; nested: boolean; started: boolean }>()
+const launches = new Map<string, { nested: boolean; started: boolean; hold?: ReturnType<typeof deferred<void>>; held?: boolean }>()
 const branches = new Set<string>()
 const failedHelpers = new Set<string>()
+const createdHelpers = new Set<string>(), deleted = new Set<string>()
 const largeLeaves = new Set<string>()
 const manual: string[] = []
 const watch = new AbortController()
@@ -22,6 +24,13 @@ let streamFailure: unknown
 const text = "LEAF_TASK ROOT_FACT preserve the exempt tail and finish verification. " + "Earlier detailed findings and useful facts. ".repeat(700)
 const events = (async () => {
   for await (const event of test.client.event.subscribe({ signal: watch.signal })) {
+    if (event.type === "session.created" && event.data.metadata?.context_manager_job === true) {
+      assert.equal(event.data.parentID, undefined)
+      assert.equal(event.data.agent, AGENT)
+      assert.equal(event.data.metadata.context_manager_edit, false)
+      createdHelpers.add(event.data.sessionID)
+    }
+    if (event.type === "session.deleted") deleted.add(event.data.sessionID)
     if (event.type === "session.metadata.updated") {
       const auto = event.data.metadata?.[AUTO_KEY] as { pause?: { phase?: string } } | undefined
       if (auto?.pause?.phase === "manual") manual.push(event.data.sessionID)
@@ -30,11 +39,15 @@ const events = (async () => {
 })().catch((error) => { if (!watch.signal.aborted) streamFailure = error })
 const helper = (messages: unknown) => JSON.stringify(messages).includes("<selected_range_")
 test.respond((wire, scope) => {
-  if (helper(wire.messages)) return scope.parentID && failedHelpers.has(scope.parentID) ? { text: "Incomplete summary", finish: "length" } : "ROOT_FACT: earlier findings retained. The delegated task remains unfinished; continue verification using the unchanged recent tool results."
+  if (helper(wire.messages)) return failedHelpers.has(scope.sessionID) ? { text: "Incomplete summary", finish: "length" } : "ROOT_FACT: earlier findings retained. The delegated task remains unfinished; continue verification using the unchanged recent tool results."
   const launch = launches.get(scope.sessionID)
   if (launch && !launch.started) {
     launch.started = true
-    return { tool: { name: "subagent", input: { agent: "fixture-worker", description: "Synthetic child compaction", prompt: launch.nested ? "SPAWN_LEAF" : text, ...(launch.nested ? {} : { model: "fixture/small" }), background: launch.background } } }
+    return { tool: { name: "subagent", input: { agent: "fixture-worker", description: "Synthetic child compaction", prompt: launch.nested ? "SPAWN_LEAF" : text, ...(launch.nested ? {} : { model: "fixture/small" }) } } }
+  }
+  if (launch?.hold && !launch.held) {
+    launch.held = true
+    return { text: "Parent working independently", finish: "stop", pause: launch.hold.promise }
   }
   const current = JSON.stringify(wire.messages.findLast((message) => message.role === "user"))
   if (current.includes("SPAWN_LEAF") && !branches.has(scope.sessionID)) {
@@ -63,7 +76,22 @@ const make = async () => {
   roots.push(session.id)
   return session.id
 }
-const verifyLeaf = async (id: string) => {
+const cleanedHelpers = async (owner: string, start: number) => {
+  const calls = test.calls.slice(start).filter(call => helper(call.wire.messages))
+  assert.ok(calls.length, "expected a real summary request")
+  const first = (await test.client.session.context({ sessionID: owner })).find(message => message.type === "user")!
+  assert.ok(JSON.stringify(calls[0].wire.messages).includes(first.id), "summary prefix contains the owning leaf's original user message ID")
+  for (const { scope } of calls) {
+    assert.equal(scope.parentID, undefined)
+    await test.until(() => createdHelpers.has(scope.sessionID) && deleted.has(scope.sessionID), `marked helper ${scope.sessionID} created and deleted`)
+  }
+  return calls
+}
+const sawReport = (owner: string, worker: string) => test.calls.some(call => {
+  const content = call.wire.messages.findLast(message => message.role === "user")?.content
+  return call.scope.sessionID === owner && typeof content === "string" && content.includes(`<subagent sessionID="${worker}" state="completed"`)
+})
+const verifyLeaf = async (id: string, start: number) => {
   await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })
   const info = await test.client.session.get({ sessionID: id })
   const cm = await controller(id)
@@ -91,7 +119,7 @@ const verifyLeaf = async (id: string) => {
   assert.equal(sourceTool.state.status, "completed")
   assert.equal(outputs[0].content, sourceTool.state.content.map((part) => part.type === "text" ? part.text : "").join("\n"))
   assert.ok(!manual.includes(id))
-  assert.equal((await test.client.session.list({ parentID: id })).data.filter((child) => child.metadata?.context_manager_job).length, 0)
+  await cleanedHelpers(id, start)
   return cm
 }
 try {
@@ -99,30 +127,42 @@ try {
   const primary = await make()
   assert.equal((await (await controller(primary)).load()).auto?.strategy, "AUTO_PER_TURN")
   await test.client.session.switchModel({ sessionID: primary, model: { providerID: "fixture", id: "small" } })
+  const primaryStart = test.calls.length
   await send(primary, text)
-  await verifyLeaf(primary)
+  await verifyLeaf(primary, primaryStart)
   checks.push("default AUTO_PER_TURN last resort in one active turn; exact exempt tool tail; later tool continuation")
 
-  for (const scenario of [{ background: false, nested: false }, { background: true, nested: false }, { background: false, nested: true }, { background: true, nested: true }]) {
+  for (const nested of [false, true]) for (const busy of [false, true]) {
     const parent = await make()
     await send(parent, "PARENT_ONLY EXERCISE_TOOL")
     const cm = await controller(parent)
     await cm.prune((await cm.load()).blocks[0].sourceIDs, { reasoning: true })
     await cm.host.auto!.command(parent, { action: "strategy", strategy: "MANUAL" })
     const policy = structuredClone((await cm.load()).policy)
-    launches.set(parent, { ...scenario, started: false })
-    await send(parent, "LAUNCH_DELEGATION")
+    const launch = { nested, started: false, hold: busy ? deferred<void>() : undefined }
+    launches.set(parent, launch)
+    const start = test.calls.length
+    await test.client.session.prompt({ sessionID: parent, text: "LAUNCH_DELEGATION" })
     const child = await test.until(async () => (await test.client.session.list({ parentID: parent })).data.find((item) => !item.metadata?.context_manager_job), "child created")
-    const leaf = scenario.nested ? await test.until(async () => (await test.client.session.list({ parentID: child.id })).data.find((item) => !item.metadata?.context_manager_job), "nested child created") : child
-    await verifyLeaf(leaf.id)
+    const leaf = nested ? await test.until(async () => (await test.client.session.list({ parentID: child.id })).data.find((item) => !item.metadata?.context_manager_job), "nested child created") : child
+    await test.until(() => leaves.has(leaf.id), "real leaf reached provider")
+    await verifyLeaf(leaf.id, start)
+    if (busy) {
+      assert.equal(launches.get(parent)?.held, true)
+      assert.equal(await cm.host.idle(parent), false)
+      launch.hold!.resolve()
+    }
+    if (nested) await test.until(() => sawReport(child.id, leaf.id), "branch receives leaf completion")
     await test.client.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(60000) })
+    await test.until(() => sawReport(parent, child.id), "parent receives child completion")
+    await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
     assert.equal((await test.client.session.get({ sessionID: child.id })).outcome, "succeeded")
     assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
     assert.deepEqual((await cm.load()).policy, policy)
     assert.equal((await test.client.session.get({ sessionID: leaf.id })).metadata?.unrelated, "parent-value")
     const leafCM = await controller(leaf.id)
     assert.equal((await leafCM.host.auto!.command(leaf.id, { action: "strategy", strategy: "MANUAL" })).strategy, "AUTO_PER_TURN")
-    checks.push(`${scenario.background ? "background" : "foreground"} ${scenario.nested ? "nested" : "direct"} built-in subagent: inherited ledger isolated, parent MANUAL overridden, active-prefix recovery without manual input`)
+    checks.push(`${nested ? "nested" : "direct"} background subagent with ${busy ? "held" : "unheld"} parent: inherited ledger isolated, parent MANUAL overridden, active-prefix recovery and native completion report`)
   }
 
   const queued = await make()
@@ -141,34 +181,51 @@ try {
   checks.push("steered and queued prompts during last-resort summarization delivered exactly once")
 
   const failed = await make()
-  failedHelpers.add(failed)
   await test.client.session.switchModel({ sessionID: failed, model: { providerID: "fixture", id: "small" } })
-  await send(failed, text)
+  const failStart = test.calls.length
+  const failBarrier = test.parallel(1000)
+  await test.client.session.prompt({ sessionID: failed, text })
+  try {
+    await test.until(() => failBarrier.count() === 1, "failure scenario helper reached provider")
+    const id = test.calls.at(-1)!.scope.sessionID
+    await test.until(() => createdHelpers.has(id), "failure injection targets marked standalone helper")
+    failedHelpers.add(id)
+  } finally { failBarrier.release() }
+  await test.client.session.wait({ sessionID: failed }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: failed })).outcome, "failed")
   assert.equal((await (await controller(failed)).load()).policy.operations.length, 0)
   assert.equal((await (await controller(failed)).load()).auto?.pause, undefined)
   assert.equal(leaves.get(failed), 1, "no oversized continuation on summary failure")
-  assert.equal((await test.client.session.list({ parentID: failed })).data.length, 0)
+  await cleanedHelpers(failed, failStart)
   assert.ok(!manual.includes(failed))
   checks.push("failed last-resort summary ends execution without manual gate, partial write or oversized dispatch")
 
   const stopped = await make()
-  launches.set(stopped, { background: false, nested: true, started: false })
+  const stopHold = deferred<void>()
+  launches.set(stopped, { nested: true, started: false, hold: stopHold })
   const held = test.parallel(1000)
+  const stopStart = test.calls.length
   await test.client.session.prompt({ sessionID: stopped, text: "LAUNCH_STOPPED_TREE" })
   await test.until(() => held.count() === 1, "nested child last-resort helper held")
   const child = (await test.client.session.list({ parentID: stopped })).data[0]
   const leaf = (await test.client.session.list({ parentID: child.id })).data.find((item) => !item.metadata?.context_manager_job)!
+  await test.until(() => launches.get(stopped)?.held, "ancestor running independently")
   await test.client.session.interrupt({ sessionID: stopped, resume: false })
-  held.release()
+  stopHold.resolve()
   await test.client.session.wait({ sessionID: stopped }, { signal: AbortSignal.timeout(60000) })
-  await test.client.session.wait({ sessionID: leaf.id }, { signal: AbortSignal.timeout(60000) })
   const stoppedCM = await controller(leaf.id)
+  assert.equal((await stoppedCM.load()).auto?.pause?.phase, "auto", "independent leaf remains held after ancestor interrupt")
+  const stoppedJob = test.calls.slice(stopStart).find(call => helper(call.wire.messages))!.scope.sessionID
+  await test.client.session.interrupt({ sessionID: leaf.id, resume: false })
+  await test.until(() => deleted.has(stoppedJob), "stopping active leaf retires its helper before provider release")
+  held.release()
+  await test.client.session.wait({ sessionID: leaf.id }, { signal: AbortSignal.timeout(60000) })
+  assert.equal((await test.client.session.get({ sessionID: leaf.id })).outcome, "interrupted")
   assert.equal((await stoppedCM.load()).policy.operations.length, 0)
   assert.equal((await stoppedCM.load()).auto?.pause, undefined)
   assert.equal(leaves.get(leaf.id), 1)
-  await test.until(async () => !(await test.client.session.list({ parentID: leaf.id })).data.length, "cancelled nested helper cleanup")
-  checks.push("Stop foreground ancestor cancels nested last-resort work with no late checkpoint or continuation")
+  await cleanedHelpers(leaf.id, stopStart)
+  checks.push("Stop active ancestor leaves its background worker alone; stopping the nested worker cancels its last-resort helper without late checkpoint or continuation")
 
   const oversized = await make()
   await test.client.session.switchModel({ sessionID: oversized, model: { providerID: "fixture", id: "small" } })
@@ -185,6 +242,7 @@ try {
   await writeFile(test.configPath, JSON.stringify(configuration))
   await test.until(async () => { try { return (await (await controller(primary)).load()).models.length && (await remoteHost(test.client, primary).load()).settings.autocompaction.lastResortKeepTokens === 20000 } catch { return false } }, "default-sized tail configuration reload")
   const large = await make()
+  const largeStart = test.calls.length
   largeLeaves.add(large)
   await send(large, "LEAF_TASK LARGE ROOT_FACT\n" + "Earlier detailed findings and useful facts. ".repeat(4000))
   assert.equal((await test.client.session.get({ sessionID: large })).outcome, "succeeded")
@@ -193,9 +251,10 @@ try {
   const largeRequests = test.calls.filter((call) => call.scope.sessionID === large).map((call) => call.wire)
   const tail = largeRequests.find((wire) => JSON.stringify(wire).includes("Context manager compact summary"))!.messages.filter((message) => message.role === "tool")
   assert.ok(tail.reduce((sum, message) => sum + tokenCount(String(message.content)), 0) >= 20000)
-  const chunks = test.calls.filter((call) => call.scope.parentID === large && helper(call.wire.messages))
+  const chunks = await cleanedHelpers(large, largeStart)
   assert.ok(chunks.length > 1 && chunks.every((call) => call.wire.model === "small"))
-  assert.equal((await test.client.session.list({ parentID: large })).data.length, 0)
+  assert.equal(new Set(chunks.map(call => call.scope.sessionID)).size, chunks.length, "each bounded chunk has its own helper session")
+  assert.ok([...createdHelpers].every(id => deleted.has(id)), "every marked helper was deleted")
   checks.push("20000-token exempt tail on the wire with bounded multi-chunk summaries through a smaller helper model")
 
   const before = (await controller(primary)).load()
@@ -211,6 +270,7 @@ try {
   assert.equal(streamFailure, undefined)
   passed = true
 } finally {
+  for (const launch of launches.values()) launch.hold?.resolve()
   watch.abort()
   await events
   for (const sessionID of roots) await test.client.session.remove({ sessionID }).catch(() => {})

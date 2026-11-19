@@ -6,6 +6,7 @@ import { AGENT, EDIT_AGENT, KEY } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { emptyPolicy, readPolicy } from "../src/context.ts"
 import { nativeSession } from "./native-fixtures.ts"
+import { deferred } from "./async.ts"
 
 test("V2 host creates owned deny-all helpers and separates admission, completion and text extraction", async () => {
   const mock = mockContext()
@@ -14,7 +15,7 @@ test("V2 host creates owned deny-all helpers and separates admission, completion
   assert.equal(adapter.manualJob(id), false)
   assert.equal(mock.state.created[0].agent, AGENT)
   assert.deepEqual(mock.state.created[0].permissions, [{ action: "*", resource: "*", effect: "deny" }])
-  assert.equal(mock.state.created[0].parentID, "ses_native")
+  assert.ok(!("parentID" in mock.state.created[0]), "native child sessions report their completed round into their parent's inbox")
   assert.deepEqual(mock.state.created[0].metadata, { context_manager_job: true, context_manager_edit: false })
   assert.equal(await adapter.host.generate(id, { providerID: "fixture", modelID: "model", variant: "high" }, "Synthetic prompt"), "Answer only")
   assert.equal(mock.sessions.get(id)?.model?.variant, "high")
@@ -36,6 +37,63 @@ test("helper trigger belongs to the live owner, not persisted or inherited metad
   await adapter.host.remove(manual)
   assert.equal(adapter.manualJob(manual), false)
   await adapter.close()
+})
+
+test("deleting the owner removes only its standalone helpers without relying on a child cascade", async () => {
+  const mock = mockContext()
+  mock.sessions.set("ses_other", nativeSession("ses_other"))
+  const adapter = pluginHost(mock.context)
+  const first = await adapter.host.createJob("summary", "ses_native")
+  const second = await adapter.host.createJob("edit", "ses_native")
+  const other = await adapter.host.createJob("summary", "ses_other")
+  await adapter.deleted("ses_native")
+  assert.deepEqual(mock.state.removed.sort(), [first, second].sort())
+  assert.equal(adapter.owns(first, "ses_native"), false)
+  assert.ok(adapter.owns(other, "ses_other"))
+  await adapter.close()
+})
+
+test("unload drains helper creation already admitted before its standalone session ID was known", async () => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  const started = deferred(), release = deferred()
+  const create = mock.context.session.create
+  mock.context.session.create = async (input) => { started.resolve(); await release.promise; return create(input) }
+  const job = adapter.host.createJob("summary", "ses_native")
+  await started.promise
+  let closed = false
+  const closing = adapter.close().then(() => { closed = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(closed, false)
+  release.resolve()
+  await assert.rejects(job, /unloaded/)
+  await closing
+  assert.deepEqual(mock.state.removed, ["ses_job1"])
+  assert.deepEqual([...mock.sessions.keys()], ["ses_native"])
+})
+
+test("owner deletion during the final history read rejects the reply and coalesces pending helper removal", async () => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  const id = await adapter.host.createJob("summary", "ses_native", "manual")
+  const reading = deferred(), releaseRead = deferred(), releaseRemove = deferred()
+  const context = mock.context.session.context, remove = mock.context.session.remove
+  mock.context.session.context = async input => {
+    const snapshot = await context(input)
+    reading.resolve(); await releaseRead.promise
+    return snapshot
+  }
+  mock.context.session.remove = async input => { await releaseRemove.promise; await remove(input) }
+  const result = adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Synthetic")
+  await reading.promise
+  const deleting = adapter.deleted("ses_native"), removal = adapter.host.remove(id)
+  assert.equal(adapter.owns(id, "ses_native"), false)
+  assert.equal(adapter.manualJob(id), false)
+  releaseRead.resolve()
+  await assert.rejects(result, /cancelled/)
+  releaseRemove.resolve()
+  await Promise.all([deleting, removal, adapter.close()])
+  assert.deepEqual(mock.state.removed, [id])
 })
 
 test("V2 helpers reject provider failures and output truncation rather than applying partial text", async () => {

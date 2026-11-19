@@ -80,6 +80,54 @@ test("fork accounting excludes copied reports until its own request receives usa
   assert.equal(capture?.budget?.reported?.messageID, reply.id)
 })
 
+test("a different host or folded tool declaration cannot reuse a historical request anchor", async t => {
+  const mock = await setup(t)
+  const data = nativeFixture()
+  for (const m of data.native) if (m.type === "assistant") m.tokens = { input: 4000, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }
+  mock.messages.set(data.session.id, data.native)
+  const event = { sessionID: data.session.id, agent: "build", model: { providerID: "fixture", id: "model" }, system: [], messages: [...data.canonical], tools: {}, options: {} }
+  const run = async () => {
+    await mock.hooks.get("context")!(event)
+    return (await mock.store.budget(data.session.id))!
+  }
+  const previous = await run()
+  assert.equal(previous.anchor?.matched, false)
+  mock.state.version += "-updated"
+  const next = await run()
+  assert.notEqual(next.scope, previous.scope)
+  assert.equal(next.anchor, undefined)
+  event.messages.push(Message.make(Message.tools({ remove: ["fixture"] })))
+  const marked = await run()
+  assert.notEqual(marked.scope, next.scope)
+  event.tools = { fixture: { description: "Private definition", input: { type: "object" } } }
+  const shadowed = await run()
+  assert.notEqual(marked.scope, shadowed.scope)
+  assert.doesNotMatch(JSON.stringify(shadowed), /Private definition/)
+})
+
+test("variant overlays affect accounting but never leave through inspection or the usage cache", async t => {
+  const mock = await setup(t)
+  const models = mock.context.model.list
+  let secret = "PRIVATE_VARIANT_A"
+  mock.context.model.list = async () => {
+    const result = await models()
+    return { ...result, data: result.data.map(model => ({ ...model, canonical: "openai", modelID: "gpt-4", variants: [{ id: "high", headers: { Authorization: secret } }] })) }
+  }
+  const sessionID = "ses_native"
+  const event = { sessionID, model: { providerID: "fixture", id: "model", variant: "high" }, agent: "build", system: [], messages: [], tools: {}, options: {} }
+  await mock.hooks.get("context")!(event)
+  const previous = await mock.store.budget(sessionID)
+  secret = "PRIVATE_VARIANT_B"
+  await mock.hooks.get("context")!(event)
+  const next = await mock.store.budget(sessionID)
+  assert.notEqual(next?.scope, previous?.scope)
+  const inspection = await mock.rpc.inspect({ sessionID }, call)
+  assert.ok("models" in inspection)
+  assert.deepEqual(inspection.models[0].variants, [{ id: "high" }])
+  assert.equal(inspection.models[0].canonical, "openai")
+  assert.doesNotMatch(JSON.stringify([inspection, previous, next]), /PRIVATE_VARIANT/)
+})
+
 test("request projection reuse distinguishes same-revision candidates and never crosses hook inputs", async t => {
   const mock = await setup(t)
   const data = nativeFixture()
@@ -187,21 +235,24 @@ test("committed revert resets historical usage scope and matches the new request
   assert.equal((await mock.store.capture(session.id))?.budget?.reported?.messageID, reply.id)
 })
 
-for (const target of ["provider", "model"] as const) test(`${target} compatibility changes reset usage and invalidate a held request`, async (t) => {
+for (const [target, field] of [["provider", "compatibility"], ["model", "compatibility"], ["provider", "canonical"], ["model", "canonical"], ["model", "capabilities"]] as const) test(`${target} ${field} changes reset usage and invalidate a held request`, async (t) => {
   const mock = await setup(t)
   const data = nativeFixture()
   const session = mock.sessions.get("ses_native")!
   session.metadata = { [AUTO_KEY]: { strategy: "MANUAL" } }
-  let compatibility: { requireReasoning: boolean } | undefined
+  let changed: boolean | undefined
+  const definition = () => field === "compatibility" ? { compatibility: { requireReasoning: changed } }
+    : field === "canonical" ? { canonical: changed ? "canonical-a" : "canonical-b" }
+    : { capabilities: { tools: true, input: changed ? ["text"] : ["text", "image"], output: ["text"] } }
   const provider = mock.context.provider.get
   const models = mock.context.model.list
   if (target === "provider") mock.context.provider.get = async () => {
     const result = await provider({ providerID: "fixture" })
-    return { ...result, data: { ...result.data, compatibility } }
+    return { ...result, data: { ...result.data, ...(changed === undefined ? {} : definition()) } }
   }
   else mock.context.model.list = async () => {
     const result = await models()
-    return { ...result, data: result.data.map((model) => ({ ...model, compatibility })) }
+    return { ...result, data: result.data.map((model) => ({ ...model, ...(changed === undefined ? {} : definition()) })) }
   }
   for (const message of data.native) if (message.type === "assistant") message.tokens = { input: 4000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } }
   mock.messages.set(session.id, data.native)
@@ -209,7 +260,7 @@ for (const target of ["provider", "model"] as const) test(`${target} compatibili
   await mock.hooks.get("context")!(event())
   const previous = (await mock.store.budget(session.id))!
   assert.ok(previous.anchor)
-  compatibility = { requireReasoning: true }
+  changed = true
   const next = event()
   await mock.hooks.get("context")!(next)
   const reset = (await mock.store.budget(session.id))!
@@ -237,7 +288,7 @@ for (const target of ["provider", "model"] as const) test(`${target} compatibili
   assert.equal(pause?.phase, "manual")
   assert.equal(pause?.accounting?.source, "provider-matched")
   assert.equal(pause?.accounting?.reported?.messageID, reply.id)
-  compatibility = { requireReasoning: false }
+  changed = false
   const state = await mock.rpc.state({ sessionID: session.id }, call)
   assert.ok("strategy" in state)
   assert.equal(state.pause?.phase, "invalid")
@@ -255,6 +306,44 @@ test("V2 summary helpers receive isolated system context and no advertised tools
   assert.deepEqual(event.system, [{ type: "text", text: SUMMARY_EDIT_SYSTEM }])
   assert.deepEqual(event.tools, {})
   assert.deepEqual(event.options, { maxTokens: 4096 })
+})
+
+test("only helpers strip chronological tool declarations, preserving mixed system text and metadata", async t => {
+  const mock = await setup(t)
+  const add = Message.make(Message.tools({ add: [{ name: "injected", description: "Not a helper tool", inputSchema: { type: "object" } }] }))
+  const mixed = { ...Message.make(Message.tools({ remove: ["other"] })), id: "msg_mixed", content: [Message.text("Keep this note")], metadata: { keep: true } }
+  const plain = Message.user("Keep the input")
+  const messages = [add, mixed, plain]
+  for (const hook of ["context", "generate"]) for (const agent of [AGENT, EDIT_AGENT, "build"]) {
+    const helper = agent !== "build"
+    mock.sessions.get("ses_native")!.metadata = helper ? { context_manager_job: true } : {}
+    const event = { sessionID: "ses_native", agent, model: { providerID: "fixture", id: "model" }, messages, system: [], tools: { shell: { description: "Shell", input: {} } }, options: {} }
+    await mock.hooks.get(hook)!(event)
+    assert.deepEqual(event.messages, helper ? [{ id: mixed.id, role: "system", content: mixed.content, metadata: mixed.metadata }, plain] : messages)
+    assert.deepEqual(Object.keys(event.tools), helper ? [] : ["shell"])
+    assert.ok("tools" in add && "tools" in mixed)
+  }
+})
+
+test("a retired helper allows only its owning session to retry failed removal", async t => {
+  const mock = await setup(t)
+  const sessionID = "ses_native", other = "ses_other"
+  mock.sessions.set(other, { ...mock.sessions.get(sessionID)!, id: other })
+  const id = await mock.rpc.createJob({ sessionID, purpose: "edit" }, call)
+  if (typeof id !== "string") throw new Error("Missing helper")
+  const input = { sessionID, jobID: id }
+  const remove = mock.context.session.remove
+  mock.context.session.remove = async () => { throw new Error("Transient removal failure") }
+  await assert.rejects(mock.rpc.removeJob(input, call), /Transient removal failure/)
+  mock.context.session.remove = remove
+  await assert.rejects(mock.rpc.jobHistory(input, call), /does not belong/)
+  await assert.rejects(mock.rpc.jobProgress(input, call), /does not belong/)
+  await assert.rejects(mock.rpc.abortJob(input, call), /does not belong/)
+  await assert.rejects(mock.rpc.generate({ ...input, purpose: "edit", text: "Must not run", model: { providerID: "fixture", modelID: "model" } }, call), /does not belong/)
+  await assert.rejects(mock.rpc.removeJob({ ...input, sessionID: other }, call), /does not belong/)
+  await mock.rpc.removeJob(input, call)
+  assert.deepEqual(mock.state.removed, [id])
+  await assert.rejects(mock.rpc.removeJob(input, call), /does not belong/)
 })
 
 test("manual RPC generation leaves oversized input to the provider for summaries and edits", async (t) => {
@@ -363,4 +452,26 @@ test("V2 fresh spilling preserves structured output and attachments and owns the
   const short = { status: "completed", result: { content: "small", metadata: {} as Record<string, unknown> } }
   await mock.hooks.get("execute.after")!(short)
   assert.equal(short.result.metadata.truncated, false)
+})
+
+test("tool spilling does not re-label a native preview as full output or bypass later output normalization", async t => {
+  const mock = await setup(t)
+  const spill = t.mock.method(mock.store, "spill")
+  const text = "partial output\n".repeat(4000)
+  const result = { content: text, output: { output: text, outputPath: "original.log" }, metadata: { truncated: true, exit: 0 } }
+  const native = { status: "completed", result }
+  await mock.hooks.get("execute.after")!(native)
+  assert.equal(native.result, result)
+  assert.equal(spill.mock.callCount(), 0)
+  for (const content of [undefined, []]) {
+    const result = { output: { data: text }, content }
+    const fallback = { status: "completed", result }
+    await mock.hooks.get("execute.after")!(fallback)
+    assert.equal(fallback.result, result, "the host may still convert structured output to text after this hook")
+  }
+  const failure = { status: "error", error: { message: text, metadata: { interrupted: true, shellID: "sh_test" } } }
+  const before = structuredClone(failure)
+  await mock.hooks.get("execute.after")!(failure)
+  assert.deepEqual(failure, before)
+  assert.equal(spill.mock.callCount(), 0)
 })

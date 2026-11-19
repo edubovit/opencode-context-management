@@ -311,8 +311,9 @@ export function project(active: Envelope[], policy: Policy, observe?: (op: Opera
           b.allToolsPruned = true
         }
         b.messages = b.messages.map((message) => {
+          const reason = op.pruneReason || op.mode === "prune-reason"
           const parts = message.parts.flatMap((part): Part[] => {
-            if (part.type === "reasoning" && (op.pruneReason || op.mode === "prune-reason") &&
+            if (part.type === "reasoning" && reason &&
                 !(message.info.role === "assistant" && message.info.retainReasoning)) return []
             if (part.type !== "tool") return [part]
             if (op.mode === "tool-delete") { pruned.delete(part.id); return [] }
@@ -324,6 +325,14 @@ export function project(active: Envelope[], policy: Policy, observe?: (op: Opera
             pruned.set(part.id, "all")
             return [next]
           })
+          // Old ledgers kept these parts in their hash preimage. A finished step's reasoning is now replayable,
+          // so a saved reasoning reduction must hide it without changing the preimage for later operations.
+          if (reason && message.info.role === "assistant" && message.info.retainReasoning && !message.info.error && message.info.finish) {
+            const omitted = new Set(message.info.omittedPartIDs)
+            const size = omitted.size
+            for (const part of parts) if (part.type === "reasoning") omitted.add(part.id)
+            if (omitted.size !== size) { changed = true; return { info: { ...message.info, omittedPartIDs: [...omitted] }, parts } }
+          }
           if (parts.length === message.parts.length && parts.every((part, index) => part === message.parts[index])) return message
           changed = true
           return { ...message, parts }

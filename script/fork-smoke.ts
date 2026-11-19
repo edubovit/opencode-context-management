@@ -3,11 +3,12 @@ import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import { performance } from "node:perf_hooks"
 import path from "node:path"
+import { isSessionNotFoundError } from "@opencode/client"
 import { fixture } from "./host-fixture.ts"
 import { terminal } from "./terminal.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
-import { KEY, VERSION, settings } from "../src/config.ts"
+import { AGENT, KEY, VERSION, settings } from "../src/config.ts"
 import { emptyPolicy, hash, type Block } from "../src/context.ts"
 import { contentTokens } from "../src/metrics.ts"
 import { tokenCount } from "../src/tokens.ts"
@@ -39,7 +40,7 @@ const make = async (title: string) => {
 }
 const send = async (id: string, text: string) => {
   await test.client.session.prompt({ sessionID: id, text })
-  await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(120000) })
+  await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(120000) })
   assert.equal((await info(id)).outcome, "succeeded")
 }
 const seed = async (title: string, tool = false) => {
@@ -49,8 +50,18 @@ const seed = async (title: string, tool = false) => {
 }
 const summarize = async (value: Controller, start: number, length = 1, mode: "compact" | "brief" = "compact", isolation: "off" | "head" | "total" = "off") => {
   const loaded = await value.load()
+  const startCall = test.calls.length
   const draft = await value.summarize(mode, loaded.blocks.slice(start, start + length).flatMap((block) => block.sourceIDs), undefined, undefined, isolation)
+  const job = await info(draft.jobID)
+  assert.notEqual(job.id, value.sessionID)
+  assert.equal(job.parentID, undefined)
+  assert.equal(job.agent, AGENT)
+  assert.equal(job.metadata?.context_manager_job, true)
   await applySummary(value, draft)
+  await assert.rejects(info(draft.jobID), isSessionNotFoundError)
+  const calls = test.calls.slice(startCall)
+  assert.ok(calls.length && calls.every(call => call.scope.sessionID === draft.jobID && !call.scope.parentID), "Only the standalone draft helper may dispatch during summarization")
+  return calls
 }
 const meaning = (blocks: Block[]) => blocks.map((block) => ({ kind: block.kind, messages: block.messages.map((message) => ({ role: message.info.role, parts: JSON.parse(JSON.stringify(message.parts, (key, value) => ["id", "sessionID", "messageID", "operationID"].includes(key) ? undefined : value)) })) }))
 const retained = (blocks: Block[], ids: Set<string>): Block[] => blocks.flatMap((block) => {
@@ -153,10 +164,7 @@ try {
 
   for (const mode of ["compact", "brief"] as const) for (const isolation of ["head", "total"] as const) {
     const isolated = await seed(`ISOLATION_${mode}_${isolation}`)
-    const beforeCalls = test.calls.length
-    await summarize(isolated, 1, 1, mode, isolation)
-    const helper = test.calls.slice(beforeCalls).filter((call) => call.scope.parentID === isolated.sessionID)
-    assert.ok(helper.length)
+    const helper = await summarize(isolated, 1, 1, mode, isolation)
     const first = JSON.stringify(helper[0].wire.messages)
     assert.ok(first.includes(`ISOLATION_${mode}_${isolation}_SECOND`))
     assert.equal(first.includes(`ISOLATION_${mode}_${isolation}_FIRST`), isolation === "head")
@@ -239,10 +247,8 @@ try {
     enforceCapacity = true
     await assert.rejects(child.summarize("brief", expanded.blocks[0].sourceIDs), /capacity|context_length/)
     for (let n = 0; n < 8; n++) {
-      const beforeCalls = test.calls.length
       summaryText = `FORK_SUMMARY_${n}${summaryBody}`
-      await summarize(child, n, 1, "compact", n === 1 ? "head" : "total")
-      const call = test.calls.slice(beforeCalls).find((call) => call.scope.parentID === forkID)!
+      const [call] = await summarize(child, n, 1, "compact", n === 1 ? "head" : "total")
       const text = JSON.stringify(call.wire.messages)
       assert.ok(text.includes(`RAW_ONLY_${n}`))
       for (let other = n + 1; other < 8; other++) assert.ok(!text.includes(`RAW_ONLY_${other}`))

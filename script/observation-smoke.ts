@@ -5,7 +5,7 @@ import { fixture } from "./host-fixture.ts"
 import { terminal } from "./terminal.ts"
 import { remoteHost } from "../src/control.ts"
 import { Controller } from "../src/controller.ts"
-import { settings } from "../src/config.ts"
+import { AGENT, settings } from "../src/config.ts"
 import { hash } from "../src/fingerprint.ts"
 import { deferred } from "../test/async.ts"
 
@@ -13,17 +13,24 @@ const executable = process.argv[2]
 const test = await fixture(executable, undefined, { subagents: true })
 const summary = deferred<void>(), response = deferred<void>()
 const checks: string[] = []
-let passed = false, child = "", summarizing = false, responding = false
+let passed = false, child = "", summaryJob = "", responding = false
 let tui: ReturnType<typeof terminal> | undefined
 let remote: ReturnType<typeof remoteHost> | undefined
 const snapshot = async (id: string) => ({ metadata: (await test.client.session.get({ sessionID: id })).metadata, messages: await test.client.session.context({ sessionID: id }) })
 try {
   const parent = await test.client.session.create({ location: { directory: test.project }, title: "Subagent observation fixture", model: { providerID: "fixture", id: "fixture" } })
-  child = (await test.client.session.create({ parentID: parent.id, title: "Observed worker", agent: "fixture-worker", model: { providerID: "fixture", id: "small" } })).id
-  const nested = await test.client.session.create({ parentID: child, title: "Nested worker", agent: "fixture-worker", model: { providerID: "fixture", id: "fixture" } })
+  let launched = false, delegated = false
   test.respond((wire, scope) => {
-    if (scope.parentID === child && scope.sessionID !== nested.id && JSON.stringify(wire.messages).includes("<selected_range_")) {
-      summarizing = true
+    if (scope.sessionID === parent.id && !launched) {
+      launched = true
+      return { tool: { name: "subagent", input: { agent: "fixture-worker", description: "Observed worker", model: "fixture/small", prompt: "BASELINE_FACT ".repeat(1000) } } }
+    }
+    if (scope.parentID === parent.id && !delegated) {
+      delegated = true
+      return { tool: { name: "subagent", input: { agent: "fixture-worker", description: "Nested worker", model: "fixture/fixture", prompt: "NESTED_WORK" } } }
+    }
+    if (JSON.stringify(wire.messages).includes("<selected_range_")) {
+      summaryJob = scope.sessionID
       return { text: `OBSERVED_SUMMARY ${"Relevant retained fact. ".repeat(100)}`, finish: "stop", pause: summary.promise }
     }
     if (scope.sessionID === child && JSON.stringify(wire.messages.at(-1)).includes("WAIT_ACTIVE")) {
@@ -32,16 +39,35 @@ try {
     }
     return "Completed fixture step"
   })
-  await test.client.session.prompt({ sessionID: child, text: "BASELINE_FACT ".repeat(1000) })
+  await test.client.session.prompt({ sessionID: parent.id, text: "Launch worker and delegate nested work" })
+  child = (await test.until(async () => (await test.client.session.list({ parentID: parent.id })).data.find(item => item.agent === "fixture-worker"), "real child created")).id
+  const nested = await test.until(async () => (await test.client.session.list({ parentID: child })).data.find(item => item.agent === "fixture-worker"), "real nested child created")
+  const reported = (from: number, owner: string, worker: string, text = "") => test.calls.slice(from).some(call => {
+    const content = call.wire.messages.findLast(message => message.role === "user")?.content
+    return call.scope.sessionID === owner && typeof content === "string" && content.includes(`<subagent sessionID="${worker}" state="completed"`) && content.includes(text)
+  })
+  await test.until(() => reported(0, child, nested.id), "real nested child completed and reported")
+  await test.until(() => reported(0, parent.id, child), "parent receives child completion")
+  assert.equal((await test.client.session.get({ sessionID: nested.id })).outcome, "succeeded")
   await test.client.session.wait({ sessionID: child }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: child })).outcome, "succeeded")
   test.usage((_wire, scope) => scope.sessionID === child ? { input: 9800, output: 500 } : undefined)
+  const secondStart = test.calls.length
   await test.client.session.prompt({ sessionID: child, text: "SECOND_STEP" })
   await test.client.session.wait({ sessionID: child }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: child })).outcome, "succeeded")
+  await test.until(() => reported(secondStart, parent.id, child), "second child completion reported before observation")
   test.usage(() => undefined)
   await test.client.session.prompt({ sessionID: child, text: "WAIT_ACTIVE" })
-  await test.until(() => summarizing, "child automatic helper paused")
+  await test.until(() => summaryJob, "child automatic helper paused")
+  const job = await test.client.session.get({ sessionID: summaryJob })
+  assert.equal(job.parentID, undefined)
+  assert.equal(job.agent, AGENT)
+  assert.equal(job.metadata?.context_manager_job, true)
+  const helperRequest = test.calls.find(call => call.scope.sessionID === job.id)!
+  const childInputs = (await test.client.session.context({ sessionID: child })).filter(message => message.type === "user")
+  assert.ok(childInputs.some(message => JSON.stringify(helperRequest.wire.messages).includes(message.id)), "marked helper summarizes this child's source")
+  await assert.rejects(remoteHost(test.client, summaryJob, true).load(), /Internal compaction helpers are not subagents/)
   remote = remoteHost(test.client, child, true)
   const initial = await remote.load()
   assert.equal(initial.auto.pause?.phase, "auto")
@@ -106,7 +132,10 @@ try {
   await test.client.session.wait({ sessionID: child }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: child })).outcome, "succeeded")
   await seen("Idle · Observed worker")
-  assert.equal(test.calls.length, resumedCalls)
+  await test.until(() => reported(resumedCalls, parent.id, child, "OBSERVED_FINAL_RESULT"), "native parent notification for completed observed child")
+  const notifications = test.calls.slice(resumedCalls)
+  assert.deepEqual(notifications.map(call => call.scope.sessionID), [parent.id])
+  const completedCalls = test.calls.length
   await keys("\x1b")
   await seen("Subagent contexts")
   await keys("\x1b")
@@ -124,7 +153,7 @@ try {
   assert.equal(secondPage.items.length, 2)
   assert.equal(new Set([...firstPage.items, ...secondPage.items].map(item => item.id)).size, 52)
   assert.equal(secondPage.next, undefined)
-  assert.equal(test.calls.length, resumedCalls)
+  assert.equal(test.calls.length, completedCalls)
   await browser.close()
   checks.push("native child pagination preserves parent filtering and reaches children beyond the first fifty without model requests")
   passed = true

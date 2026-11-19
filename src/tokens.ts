@@ -78,7 +78,9 @@ export function tokenBasis(choice: { providerID: string; modelID: string } | und
   const override = choice && options.overrides[`${choice.providerID}/${choice.modelID}`]
   if (override) return { ...identity, encoding: override, library: TOKENIZER_ID, source: "configured override" }
   const id = model?.modelID ?? choice?.modelID ?? ""
-  const openai = choice?.providerID === "openai" || choice?.providerID === "azure" || choice?.providerID.includes("github-copilot") || model?.package === "aisdk:@ai-sdk/azure" || model?.package === "@opencode/ai/providers/azure"
+  const provider = model?.canonical ?? choice?.providerID
+  const azure = model?.package === "aisdk:@ai-sdk/azure" || /^@opencode\/ai\/providers\/azure(?:\/(?:chat|responses))?$/.test(model?.package ?? "")
+  const openai = provider === "openai" || provider === "azure" || provider === "github-copilot" || provider === "github-copilot-enterprise" || (!model?.canonical && azure)
   if (openai && /^(gpt-5(?:[.-]|$)|gpt-4o(?:-|$)|chatgpt-4o-|gpt-4\.[15](?:-|$)|o[13](?:-|$)|o4-mini(?:-|$))/.test(id))
     return { ...identity, encoding: "o200k_base", library: TOKENIZER_ID, source: "model-name mapping" }
   if (openai && /^(gpt-4(?:-|$)|gpt-3\.5(?:-|$)|gpt-35-turbo(?:-|$))/.test(id))

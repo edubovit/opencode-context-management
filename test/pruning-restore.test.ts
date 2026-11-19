@@ -207,7 +207,9 @@ test("whole-call restoration recreates dropped empty assistant and result wrappe
   assistant.content = assistant.content.filter((part) => part.type !== "text")
   f.raw.splice(0, f.raw.length, ...transcriptView(f.session, f.native))
   const index = f.canonical.findIndex((message) => message.id === assistant.id)
-  f.canonical[index] = Message.make({ ...f.canonical[index], content: f.canonical[index].content.filter((part) => part.type !== "text") })
+  const stored = f.canonical[index]
+  assert.equal(stored.role, "assistant")
+  f.canonical[index] = Message.make({ ...stored, content: stored.content.filter((part) => part.type !== "text") })
   f.save({ ...operation("tool-delete", [f.blocks()[0]]), pruneReason: true })
   assert.ok(!f.request().some((message) => message.id === assistant.id))
   f.save(operation("expand", [f.blocks()[0]]))

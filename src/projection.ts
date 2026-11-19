@@ -1,14 +1,14 @@
-import { Message, type ContentPart } from "@opencode/ai"
+import { Message, type AssistantMessage, type ToolResultPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { hash, activeMessages, project, replacement, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { pruneResult } from "./tool-result.ts"
-import { omitsReasoning, retainsReasoning } from "./normalize.ts"
+import { omittedContent, retainsReasoning } from "./normalize.ts"
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>
 type Entry = { message: Message; sourceIDs: string[]; anchor: number; slot: number; summaryID?: string; rules: Map<string, string> }
 
-export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly Message[], policy: Policy): Message[] {
+export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly Message[], policy: Policy, target?: Assistant["model"]): Message[] {
   if (!policy.operations.length) return [...incoming]
   if (policy.operations.every(op => op.mode === "partition")) {
     project(activeMessages(raw), policy)
@@ -31,6 +31,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
   const observed = new Set<string>()
   const seenCalls = new Set<string>()
   const seenResults = new Set<string>()
+  const unpairedResults = new Set<string>()
   let entries: Entry[] = incoming.map((message, anchor) => {
     let owner = message.id && selectable.has(message.id) ? message.id : undefined
     if (owner && edited.has(owner)) {
@@ -47,6 +48,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
       }
       calls.set(part.id, owner)
     }
+    for (const part of message.content) if (part.type === "tool-result" && !calls.has(part.id)) unpairedResults.add(part.id)
     if (!message.id && message.role === "tool") {
       const resultOwners = new Set(message.content.flatMap((part) => part.type === "tool-result" && calls.get(part.id) ? [calls.get(part.id)!] : []))
       if (resultOwners.size > 1) throw new Error("Merged tool results have ambiguous source ownership")
@@ -61,6 +63,25 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
     if (owner) observed.add(owner)
     return { message, sourceIDs: owner ? [owner] : [], anchor, slot: 0, rules: new Map() }
   })
+  const initial = entries
+  const omittedAnchor = (ids: string[]) => {
+    const positions = new Map(native.map((source, index) => [source.id, index]))
+    if (positions.size !== native.length || !ids.every(id => {
+      const source = originals.get(id)
+      return source?.type === "assistant" && omittedContent(source, target).size === source.content.length && !observed.has(id)
+    })) throw new Error("Selected summary range is absent from model context")
+    const first = positions.get(ids[0])!, last = positions.get(ids.at(-1)!)!
+    let before = -1, after = initial.length
+    for (const entry of initial) {
+      const position = positions.get(entry.sourceIDs[0] ?? entry.message.id ?? "")
+      if (position === undefined) continue
+      if (position < first) before = Math.max(before, entry.anchor)
+      else if (position > last) after = Math.min(after, entry.anchor)
+      else throw new Error("Ambiguous model context boundary for omitted summary range")
+    }
+    if (!initial.length || after !== before + 1) throw new Error("Ambiguous model context boundary for omitted summary range")
+    return before + (first + 1) / (native.length + 1)
+  }
   const saved = new Map<string, Entry[]>()
   const selectedEntries = (ids: readonly string[]) => {
     const selected = new Set(ids)
@@ -72,8 +93,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
   }
   const replace = (op: Operation, selected: Block[], summaryID = op.id) => {
     const removed = selectedEntries(op.sourceIDs)
-    if (!removed.length) throw new Error("Selected summary range is absent from model context")
-    const anchor = Math.min(...removed.map((entry) => entry.anchor))
+    const anchor = removed.length ? Math.min(...removed.map((entry) => entry.anchor)) : omittedAnchor(op.sourceIDs)
     const normalized = replacement({ ...op, id: summaryID }, selected)
     removeEntries(removed)
     entries.push(...normalized.messages.map((message, slot): Entry => ({
@@ -88,13 +108,14 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
       for (const message of block.messages) {
         const source = originals.get(message.info.id)
         const omittedShell = source?.type === "shell" && source.metadata?.background === true
-        const omittedReasoning = source?.type === "assistant" && omitsReasoning(source) &&
-          source.content.some(part => part.type === "reasoning") && source.content.every(part => part.type === "reasoning" || (part.type === "text" && part.text === ""))
-        if (!observed.has(message.info.id) && !omittedShell && !omittedReasoning && message.parts.some((part) =>
+        const omitted = source?.type === "assistant" ? omittedContent(source, target) : undefined
+        const omittedAssistant = source?.type === "assistant" && omitted?.size === source.content.length
+        if (!observed.has(message.info.id) && !omittedShell && !omittedAssistant && message.parts.some((part) =>
           part.type === "reasoning" ? !!part.text || part.metadata !== undefined : part.type === "text" ? !!part.text : part.type === "tool" || part.type === "file" || part.type === "context"))
           throw new Error(`Saved source is absent from this model's context; refusing to resurrect or discard history (${message.info.id}, ${source?.type ?? "unknown"}, ${op.mode})`)
         for (const [id, tool] of tools.get(message.info.id) ?? []) {
           const key = `${message.info.id}:${id}`
+          if (omitted?.has(tool) && !seenCalls.has(key) && !seenResults.has(key) && !unpairedResults.has(id)) continue
           if (!seenCalls.has(key) || (["completed", "error"].includes(tool.state.status) && !seenResults.has(key)))
             throw new Error("Saved tool call/result pair is absent from model context")
         }
@@ -141,27 +162,31 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
     const signature = op.mode === "tool-prune" ? hash(op.rule) : "all"
     entries = entries.flatMap((entry): Entry[] => {
       if (entry.summaryID || !entry.sourceIDs.some((id) => sources.has(id))) return [entry]
-      if (entry.message.native || entry.message.providerMetadata) throw new Error("Opaque message-level provider state cannot be safely edited")
+      const message = entry.message
+      if ("providerMetadata" in message && message.providerMetadata) throw new Error("Opaque message-level provider state cannot be safely edited")
+      if (message.role !== "assistant" && message.role !== "tool") return [entry]
       const owner = entry.sourceIDs[0]
       const original = originals.get(owner)
-      const removeReasoning = reason && !(original?.type === "assistant" && retainsReasoning(original))
+      const removeReasoning = reason && !(original?.type === "assistant" && (original.error || !original.finish) && retainsReasoning(original))
       const rules = new Map(entry.rules)
-      const content = entry.message.content.flatMap((part): ContentPart[] => {
-        if (part.type === "reasoning" && removeReasoning) return []
-        if (part.type !== "tool-call" && part.type !== "tool-result") return [part]
+      const keep = (part: AssistantMessage["content"][number]) => {
+        if (part.type !== "tool-call" && part.type !== "tool-result") return !(part.type === "reasoning" && removeReasoning)
         const tool = tools.get(owner)?.get(part.id)
         if (!tool || tool.name !== part.name) throw new Error("Selected tool identity changed before projection")
-        if (op.mode === "tool-delete") return []
-        if (part.type !== "tool-result" || !["tool-prune", "tool-prune-all"].includes(op.mode)) return [part]
-        if (rules.get(part.id) === "all" || rules.get(part.id) === signature) return [part]
+        return op.mode !== "tool-delete"
+      }
+      const result = (part: ToolResultPart) => {
+        if (!["tool-prune", "tool-prune-all"].includes(op.mode) || rules.get(part.id) === "all" || rules.get(part.id) === signature) return part
         if (part.providerExecuted && part.providerMetadata) throw new Error("Opaque provider-executed tool results cannot be pruned safely; delete the complete call with reasoning instead")
-        const next = pruneResult(part, op.mode === "tool-prune" ? "large" : "all", op.rule, tool)
+        const next = pruneResult(part, op.mode === "tool-prune" ? "large" : "all", op.rule, tools.get(owner)!.get(part.id)!)
         if (next !== part) rules.set(part.id, signature)
-        return [next]
-      })
-      if (!content.length && ["assistant", "tool"].includes(entry.message.role)) return []
-      if (content.length === entry.message.content.length && content.every((part, index) => part === entry.message.content[index])) return [entry]
-      return [{ ...entry, rules, message: Message.make({ ...entry.message, content }) }]
+        return next
+      }
+      const edited = message.role === "tool" ? { ...message, content: message.content.filter(keep).map(result) } :
+        { ...message, content: message.content.filter(keep).map(part => part.type === "tool-result" ? result(part) : part) }
+      if (!edited.content.length) return []
+      if (edited.content.length === message.content.length && edited.content.every((part, index) => part === message.content[index])) return [entry]
+      return [{ ...entry, rules, message: edited }]
     })
   })
   return entries.sort((a, b) => a.anchor - b.anchor || a.slot - b.slot).map((entry) => entry.message)

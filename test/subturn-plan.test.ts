@@ -187,7 +187,7 @@ test("effective reasoning visibility controls minimums and partition sizes", () 
   first.parts.push({ id: "reason", sessionID: "ses_plan", messageID: "first", type: "reasoning", text: " x".repeat(1000) })
   const messages = [first, batch("last", 100)]
   assert.deepEqual(check(messages, 2, 100, 200).sizes, [1050, 100])
-  first.info.omitReasoning = true
+  first.info.omittedPartIDs = ["reason"]
   first.info.retainReasoning = true
   assert.throws(() => planSubturns(messages, 2, FALLBACK_BASIS, 50, 200), /150 content tokens/)
   assert.throws(() => planSubturns(messages, 2, FALLBACK_BASIS, 100, 150), /Cannot split into two/)

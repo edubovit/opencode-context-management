@@ -1,4 +1,5 @@
 import { applySummary } from "../test/fixtures.ts"
+import { isSessionNotFoundError } from "@opencode/client"
 import assert from "node:assert/strict"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -39,6 +40,24 @@ try {
     return item?.state.status === "active" && item.features.tui
   }, "production plugin loading")
   checks.push("production V2 server and automatic TUI discovery")
+  const guard = await make()
+  await send(guard, "Nonempty context for manual native compaction")
+  const guarded = { sessionID: guard.sessionID }
+  const guardSource = await test.client.session.context(guarded)
+  const guardCalls = test.requests.length
+  const admitted = await test.client.session.compact(guarded)
+  assert.equal(admitted.type, "compaction")
+  await test.client.session.wait(guarded, { signal: AbortSignal.timeout(45000) })
+  const afterGuard = await test.client.session.context(guarded)
+  const attempts = afterGuard.filter(message => message.type === "compaction")
+  assert.equal(attempts.length, 1)
+  const [attempt] = attempts
+  assert.ok(attempt.id === admitted.id && attempt.reason === "manual" && attempt.status === "failed")
+  assert.match(attempt.error.message, /Context manager owns compaction/)
+  assert.deepEqual(afterGuard.slice(0, guardSource.length), guardSource)
+  assert.equal(test.requests.length, guardCalls)
+  await guard.dispose()
+  checks.push("admitted manual native compact on nonempty history fails at the plugin guard without a provider request or completed checkpoint")
   for (const options of [{ reasoning: true }, { reasoning: false, tools: "large" as const }, { reasoning: true, tools: "large" as const }, { reasoning: false, tools: "all" as const }, { reasoning: true, tools: "all" as const }, { reasoning: true, tools: "delete" as const }]) {
     const controller = await make()
     await send(controller, "ROOT_FACT EXERCISE_TOOL")
@@ -79,7 +98,7 @@ try {
     checks.push(`one-layer restoration ${JSON.stringify(options)}; original content and calls on the next request`)
   }
   const interrupted = await make()
-  test.respond(() => ({ tool: { name: "fixture_wait", input: {} } }))
+  test.respond(() => ({ tool: { name: "fixture_wait", input: {}, reasoning: "INTERRUPTED_PREFIX_FIXTURE" } }))
   await test.client.session.prompt({ sessionID: interrupted.sessionID, text: "Synthetic failed reasoning attempt" })
   await test.until(async () => (await test.client.session.context({ sessionID: interrupted.sessionID })).some((message) => message.type === "assistant" && message.content.some((part) => part.type === "tool" && part.state.status === "running")), "reasoning-bearing attempt awaiting interruption")
   await test.client.session.interrupt({ sessionID: interrupted.sessionID, resume: false })
@@ -94,10 +113,11 @@ try {
   test.respond(() => undefined)
   const retryView = await interrupted.load()
   assert.ok(retryView.raw.some((message) => message.info.role === "assistant" && message.info.retainReasoning))
-  assert.equal(retryView.raw.flatMap((message) => message.parts).filter((part) => part.type === "reasoning" && part.text.includes("REASONING_FIXTURE")).length, 2)
+  const markers = (texts: string[]) => texts.filter(text => ["INTERRUPTED_PREFIX_FIXTURE", "REASONING_FIXTURE"].includes(text))
+  assert.deepEqual(markers(retryView.raw.flatMap(message => message.parts.flatMap(part => part.type === "reasoning" ? [part.text] : []))), ["INTERRUPTED_PREFIX_FIXTURE", "REASONING_FIXTURE"])
   const retrySource = await test.client.session.context({ sessionID: interrupted.sessionID })
-  const beforeReasoning = (JSON.stringify(test.requests.at(-1)!.messages).match(/REASONING_FIXTURE/g) ?? []).length
-  assert.equal(beforeReasoning, 1, "Only the successful attempt's reasoning reaches the provider before pruning")
+  const wireReasoning = () => JSON.stringify(test.requests.at(-1)!.messages).match(/INTERRUPTED_PREFIX_FIXTURE|REASONING_FIXTURE/g) ?? []
+  assert.deepEqual(wireReasoning(), ["INTERRUPTED_PREFIX_FIXTURE", "REASONING_FIXTURE"], "The host replays reasoning before the interrupted tool and the later successful tool")
   const retryIDs = retryView.blocks.flatMap((block) => block.sourceIDs)
   const beforePruning = test.requests.length
   await interrupted.prune(retryIDs, { reasoning: true, tools: "all" })
@@ -105,12 +125,12 @@ try {
   assert.ok((await interrupted.load()).blocks.every((block) => block.reasonPruned))
   await send(interrupted, "Check retained failed reasoning and pruned successful reasoning")
   const retainedWire = test.requests.at(-1)!.messages
-  assert.equal((JSON.stringify(retainedWire).match(/REASONING_FIXTURE/g) ?? []).length, 0)
+  assert.deepEqual(wireReasoning(), ["INTERRUPTED_PREFIX_FIXTURE"], "Pruning removes only the successful reasoning, not the protected interrupted prefix")
   assert.doesNotMatch(JSON.stringify(retainedWire), /HEAD_FIXTURE/)
   assert.deepEqual((await test.client.session.context({ sessionID: interrupted.sessionID })).filter((message) => retrySource.some((original) => original.id === message.id)), retrySource)
   await interrupted.restoreRanges([retryIDs])
   await send(interrupted, "Check restored successful reasoning")
-  assert.equal((JSON.stringify(test.requests.at(-1)!.messages).match(/REASONING_FIXTURE/g) ?? []).length, beforeReasoning)
+  assert.deepEqual(wireReasoning(), ["INTERRUPTED_PREFIX_FIXTURE", "REASONING_FIXTURE"])
   await interrupted.dispose()
   checks.push("safe reasoning/tool outputs prune without changing host-visible failed-attempt content; next same-model request and restoration preserve native history")
   let deleting = await make()
@@ -311,11 +331,15 @@ try {
   const cancelStart = test.requests.length
   const cancelled = cancelEditor.request("HOLD_FIXTURE do not apply a late answer", { providerID: "fixture", modelID: "fixture" }).catch((error: unknown) => error)
   await test.until(() => test.requests.length > cancelStart, "pending edit provider request")
+  const editID = test.calls[cancelStart].scope.sessionID
+  const editJob = await test.client.session.get({ sessionID: editID })
+  assert.ok(editID !== partial.sessionID && !editJob.parentID && editJob.metadata?.context_manager_edit === true)
   await cancelEditor.cancel()
   assert.ok(await cancelled instanceof Error)
   release()
   await cancelEditor.dispose()
   assert.equal((await partial.load()).policy.revision, cancelRevision)
+  await assert.rejects(test.client.session.get({ sessionID: editID }), isSessionNotFoundError)
   assert.equal((await test.client.session.list({ parentID: partial.sessionID })).data.length, 0)
   checks.push("cancelled editor cannot apply late output; owned helpers removed")
 
@@ -372,7 +396,10 @@ try {
   await test.client.session.move({ sessionID: moved.sessionID, directory: destination })
   await test.client.session.wait({ sessionID: moved.sessionID })
   await test.until(async () => (await test.client.session.get({ sessionID: moved.sessionID })).location.directory === destination, "session move")
-  await test.until(async () => !(await test.client.session.list({ parentID: moved.sessionID })).data.some((session) => session.id === orphanCandidate), "moved helper cleanup")
+  await test.until(async () => test.client.session.get({ sessionID: orphanCandidate }).then(() => false, error => {
+    if (!isSessionNotFoundError(error)) throw error
+    return true
+  }), "moved helper cleanup")
   await send(moved, "Request after moving the session")
   assert.ok(!JSON.stringify(test.requests.at(-1)?.messages).includes("REASONING_FIXTURE"))
   checks.push("session movement preserves policy, routes RPC by session location and cleans old helpers")

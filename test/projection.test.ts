@@ -87,6 +87,7 @@ test("whole-call deletion removes paired results, reasoning and empty wrappers",
   assert.equal(output.length, 4)
   assert.deepEqual(output[2].content, [request[2].content[2]])
   assert.doesNotMatch(JSON.stringify(output), /call_fixture|REASON/)
+  assert.equal(request[2].role, "assistant")
   request[2] = Message.make({ ...request[2], content: request[2].content.slice(0, 2) })
   assert.equal(apply("tool-delete").length, 3)
 })
@@ -124,8 +125,8 @@ test("historical streaming and running calls must settle before any edit", () =>
 
 test("projection rejects role drift, unknown calls, duplicate results and missing pairs", () => {
   const { request, apply } = fixture()
-  assert.throws(() => apply("prune-reason", request.map((message) => message.id === "msg_assistant" ? Message.make({ ...message, role: "user" }) : message)), /Request role/)
-  assert.throws(() => apply("prune-reason", request.map((message) => message.id === "msg_assistant" ? Message.make({ ...message, content: [...message.content, ToolCallPart.make({ id: "unknown", name: "unknown", input: {} })] }) : message)), /unexpected tool call/)
+  assert.throws(() => apply("prune-reason", request.map((message) => message.id === "msg_assistant" ? Message.make({ id: message.id, role: "user", content: "Wrong role" }) : message)), /Request role/)
+  assert.throws(() => apply("prune-reason", request.map((message) => message.role === "assistant" ? Message.make({ ...message, content: [...message.content, ToolCallPart.make({ id: "unknown", name: "unknown", input: {} })] }) : message)), /unexpected tool call/)
   assert.throws(() => apply("tool-prune-all", [...request, request[3]]), /Duplicate selected/)
   for (const role of ["tool", "assistant"]) assert.throws(() => apply("tool-prune-all", request.filter((message) => message.role !== role)), /absent/)
   assert.throws(() => apply("tool-prune-all", [...request.slice(0, 3), Message.tool({ id: "call_fixture", name: "wrong", result: "output" }), request[4]]), /identity/)
@@ -133,7 +134,7 @@ test("projection rejects role drift, unknown calls, duplicate results and missin
 
 test("opaque state is refused and failed reasoning is retained while unselected hosted results remain unchanged", () => {
   const { request, assistant, apply } = fixture()
-  for (const role of ["assistant", "tool"]) assert.throws(() => apply("tool-prune-all", request.map((message) => message.role === role ? Message.make({ ...message, native: { fixture: "opaque" } }) : message)), /Opaque/)
+  assert.throws(() => apply("tool-prune-all", request.map((message) => message.role === "assistant" ? Message.make({ ...message, providerMetadata: { fixture: { opaque: "replay" } } }) : message)), /Opaque/)
   assistant.error = { type: "aborted", message: "interrupted" }
   assert.deepEqual(apply("prune-reason"), request)
   delete assistant.error
@@ -149,9 +150,19 @@ test("interrupted reasoning without a message error is not mistaken for removabl
   const reasoning = assistant.content[0]
   assert.equal(reasoning.type, "reasoning")
   reasoning.time = { created: 2 }
+  assert.equal(request[2].role, "assistant")
   request[2] = Message.make({ ...request[2], content: [{ type: "text", text: reasoning.text }, ...request[2].content.slice(1)] })
   for (const mode of ["prune-reason", "tool-delete"] as const) assert.ok(JSON.stringify(apply(mode)).includes("REASON"))
   assert.ok(JSON.stringify(apply("tool-prune-all")).includes("REASON"))
+})
+
+test("role-safe pruning preserves read-only hook message metadata without adding it to result parts", () => {
+  const { request, apply } = fixture()
+  const incoming = request.map(message => message.role === "assistant" ? { ...message, metadata: { hookOnly: "stored" } } : message)
+  const result = apply("prune-reason", incoming)
+  assert.deepEqual(Reflect.get(result[2], "metadata"), { hookOnly: "stored" })
+  assert.ok(result[2].content.every(part => !("metadata" in part)))
+  assert.equal(result[3], request[3])
 })
 
 test("failed responses do not block combined pruning or change inputs", () => {

@@ -14,7 +14,7 @@
 
 For each change:
 
-1. Read the affected code and current [server-plugin](https://opencode.ai/v2/docs/build/plugins), [RPC](https://opencode.ai/v2/docs/build/plugins/rpc) or [CLI-plugin](https://opencode.ai/v2/docs/build/plugins/cli) documentation. Verify API shapes against installed declarations and actual runtime behavior.
+1. Read the affected code and current [server-plugin](https://opencode.ai/docs/build/plugins/server), [RPC](https://opencode.ai/docs/build/plugins/rpc) or [CLI-plugin](https://opencode.ai/docs/build/plugins/cli) documentation. Verify API shapes against installed declarations and actual runtime behavior.
 2. Add a regression for the exact transition. For context edits, inspect the next same-model request before another operation can hide a defect.
 3. Keep domain logic separate from host/UI adapters; avoid unrelated refactors.
 4. Run the relevant checks below. Distinguish unit, renderer, installed-terminal and real-provider evidence.
@@ -30,7 +30,7 @@ npm run check
 
 Use Node.js **22+** and retain optional dependencies. On Windows, `npm.cmd` avoids PowerShell shim restrictions. No build step is required: OpenCode loads the `src/` server and TUI entrypoints.
 
-The supported host range is **>=2.2.5 <3**, with OpenTUI **>=0.8.0 <0.9**. Older hosts are not supported or part of the acceptance matrix. Use [package.json](../../package.json) and [package-lock.json](../../package-lock.json) as the exact dependency inventory. Saved-data compatibility is separate: keep existing ledgers, fingerprints and pinned tokenizer rules readable. Server and TUI **plugin** versions must agree on their shared RPC contract.
+The supported host range is **>=2.3.2 <3**, with OpenTUI **>=0.8.4 <0.9**. Older hosts are not supported or part of the acceptance matrix. Use [package.json](../../package.json) and [package-lock.json](../../package-lock.json) as the exact dependency inventory. Saved-data compatibility is separate: keep existing ledgers, fingerprints and pinned tokenizer rules readable. Server and TUI **plugin** versions must agree on their shared RPC contract.
 
 Upgrade public OpenCode packages together. The host owns shared runtime dependencies; do not bypass runtime compatibility checks or use aliases to force mismatched packages to load. Preserve explicit dependency overrides unless a tested replacement removes their need. Do not use forced peer resolution or unrelated upgrades to silence warnings.
 
@@ -172,7 +172,7 @@ Package, host, RPC and persisted-format compatibility are separate concerns. Do 
 
 Normal maintenance appends operations. Verified committed native revert rebuilds retained reversible layers instead. `historyHash` retains its established representation, including the fixed `nativeVersion: 2` discriminator inside the hash; this is not a runtime switch. Native-derived `retainReasoning` is a replay fact, not an extra fingerprint field.
 
-`omitReasoning` is separate model-visibility information. Keep historical replay parts for source validation and old operations; apply visibility only to serialization, counters and exported messages. An export's `historyHash` identifies that retained replay state, not a hash recomputed from its visibility-filtered message list. Hidden reasoning and restoration preimages must not enter helper prompts or effective exports.
+Track visibility separately from native identity. A cut stream can contain both replayable output and omitted parts; a failed transport can discard everything after the last local tool that ran. Keep historical replay parts for source validation and old operations; filter visibility for serialization, counters and exported messages. An export's `historyHash` identifies that retained replay state, not a hash recomputed from its visibility-filtered message list. Omitted parts and restoration preimages must not enter helper prompts or effective exports.
 
 Native-derived shell settlement/background flags also stay outside fingerprints. Keep shell records' stored domain role and turn grouping stable; summary replacement alone introduces a user/assistant pair, with distinct IDs even for a single shell record. Settled leading shell input is eligible, but a background-only omitted record needs visible follow-up context. Restoration uses current canonical pre-images, never resurrects omitted background shell wrappers, and never executes a command. Exercise `script/shell-summary-smoke.ts` against an isolated host for the immediate summary/restoration requests.
 
@@ -251,7 +251,7 @@ Reconstruction changes the ledger `epoch`, invalidates incompatible usage and ex
 - Apply only a complete successful batch in one checked write. Retry unresolved ranges only; preserve ready siblings. Cancellation prevents late application but cannot promise rollback of a write already in flight.
 - Batch start/generation/application acquire their lock before asynchronous preflight. Progress belongs to an attempt counter, not a wall-clock timestamp. Initial drafts have no separate refinement workflow; edit applied summaries through the summary reader.
 - Saved-summary editing starts a deny-all helper with only that summary and edit dialogue. Model proposals require explicit application.
-- Track helpers by live generation and parent ownership. Cleanup only owned helpers on discard/apply/close/abort/reload. Do not derive authority from copied metadata.
+- Track helpers by live generation and owner session. Create them without a native `parentID`: OpenCode can report a finished native child to its parent and trigger another model request. Remove only owned helpers on discard, apply, owner deletion/move or unload. Test that the owner's history and provider request count stay unchanged. Do not derive authority from copied metadata.
 - Manual helpers skip plugin input-budget vetoes, not ownership/source/result checks or host/provider limits. Automatic helpers and main Resume remain guarded; do not silently omit background or weaken the global multiplier.
 
 ### Live progress

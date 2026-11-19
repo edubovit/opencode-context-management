@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { readFile, writeFile } from "node:fs/promises"
 import { spawnSync } from "node:child_process"
 import path from "node:path"
+import { isSessionNotFoundError } from "@opencode/client"
 import type { fixture } from "./host-fixture.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
@@ -121,14 +122,28 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
 
   const draft = await make("stale-helper")
   for (let n = 1; n <= 3; n++) await send(draft.sessionID, `DRAFT_${n}`)
+  const ownerHistory = await native(draft.sessionID)
+  const ownerRequests = requests(draft.sessionID).length
   const loaded = await draft.load()
   const proposal = await draft.summarize("brief", loaded.blocks.slice(0, 2).flatMap((block) => block.sourceIDs))
+  assert.notEqual(proposal.jobID, draft.sessionID)
+  const helper = await info(proposal.jobID)
+  assert.equal(helper.parentID, undefined)
+  assert.deepEqual(helper.location, loaded.session.location)
+  const helperCalls = requests(proposal.jobID)
+  assert.equal(helperCalls.length, 1)
+  assert.ok(JSON.stringify(helperCalls[0].wire.messages).includes("<selected_range_"))
+  await test.client.session.wait({ sessionID: draft.sessionID })
+  assert.deepEqual(await native(draft.sessionID), ownerHistory)
+  assert.equal(requests(draft.sessionID).length, ownerRequests)
   await test.client.session.revert.stage({ sessionID: draft.sessionID, messageID: (await native(draft.sessionID)).filter((message) => message.type === "user")[1].id, files: false })
   await assert.rejects(applySummary(draft, proposal), /undo\/unrevert/)
   await test.client.session.revert.clear({ sessionID: draft.sessionID })
   await test.client.session.wait({ sessionID: draft.sessionID })
   await assert.rejects(applySummary(draft, proposal), /changed/i)
   await draft.discard()
+  await assert.rejects(info(proposal.jobID), isSessionNotFoundError)
+  assert.equal(requests(draft.sessionID).length, ownerRequests)
   observations.push({ label: "stale-helper", stagedApplyRejected: true, staleApplyRejectedAfterRedo: true })
 
   const busy = await make("busy")

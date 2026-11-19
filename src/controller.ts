@@ -1,4 +1,4 @@
-import type { Model, ModelChoice, Session } from "./model.ts"
+import { effectiveMessages, type Model, type ModelChoice, type Session } from "./model.ts"
 import { KEY, type Settings } from "./config.ts"
 import { append, hash, historyHash, activeMessages, operation, project, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { validatePruning, type Isolation, type Pruning } from "./compaction.ts"
@@ -79,13 +79,14 @@ export class Controller {
     const selected = resolveRanges(loaded.blocks, ranges)
     this.requireUnprotected(loaded, ranges.flat())
     const mode = options.tools === "large" ? "tool-prune" : options.tools === "all" ? "tool-prune-all" : options.tools === "delete" ? "tool-delete" : "prune-reason"
-    const before = historyHash(loaded.blocks.flatMap((block) => block.messages))
+    const visibleHash = (blocks: Block[]) => historyHash(effectiveMessages(blocks.flatMap(block => block.messages)))
+    const before = visibleHash(loaded.blocks)
     const operations = selected.map((blocks) => ({
       ...operation(mode, blocks, options.tools === "large" ? loaded.pruneRule : undefined, loaded.tokenizer),
       ...(options.reasoning && mode !== "prune-reason" ? { pruneReason: true as const } : {}),
     })).filter((op) => {
       const after = project(activeMessages(loaded.raw, loaded.session.revert), append(loaded.policy, op))
-      return historyHash(after.flatMap((block) => block.messages)) !== before
+      return visibleHash(after) !== before
     })
     if (!operations.length) throw new Error("No eligible content for the selected pruning modes")
     await this.applyOperations(operations, { revision: loaded.policy.revision, fingerprint: loaded.fingerprint })

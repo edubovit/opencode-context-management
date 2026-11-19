@@ -14,7 +14,8 @@ export type PluginContext = Parameters<Plugin.Plugin["setup"]>[0]
 
 export function pluginHost(ctx: PluginContext) {
   const activity = new Activity((sessionID) => ctx.session.wait({ sessionID }))
-  const jobs = new Map<string, { owner: string; purpose: "summary" | "edit"; trigger: HelperTrigger; running: boolean; cancelled: boolean; budgetError?: string }>()
+  const jobs = new Map<string, { owner: string; purpose: "summary" | "edit"; trigger: HelperTrigger; running: boolean; cancelled: boolean; retired?: boolean; removing?: Promise<void>; budgetError?: string }>()
+  const creating = new Set<Promise<string>>()
   const loading = new Map<string, Promise<SessionInfo>>()
   let closed = false
   const inherited = async (target: SessionInfo, policy: Policy, seen = new Set<string>()): Promise<Policy> => {
@@ -105,6 +106,33 @@ export function pluginHost(ctx: PluginContext) {
     loading.set(sessionID, next)
     return next
   }
+  const removeJob = async (id: string) => {
+    const job = jobs.get(id)
+    if (!job) throw new Error("Only owned summary helpers can be removed")
+    job.cancelled = job.retired = true
+    return job.removing ??= ctx.session.remove({ sessionID: id }).then(() => { jobs.delete(id) }).finally(() => { delete job.removing })
+  }
+  const removeOwned = (owner: string) => Promise.all([...jobs].filter(([, job]) => job.owner === owner).map(([id]) => removeJob(id)))
+  const createJob: Host["createJob"] = async (purpose = "summary", ownerID, trigger = "auto") => {
+    if (!ownerID) throw new Error("Summary job owner is required")
+    await nativeSession(ownerID)
+    if (closed) throw new Error("Context manager unloaded before creating a helper")
+    const job = await ctx.session.create({
+      title: purpose === "edit" ? "Context manager summary edit" : "Context manager summary job",
+      agent: purpose === "edit" ? EDIT_AGENT : AGENT,
+      metadata: { context_manager_job: true, context_manager_edit: purpose === "edit" },
+      permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    })
+    jobs.set(job.id, { owner: ownerID, purpose, trigger, running: false, cancelled: false })
+    try {
+      await nativeSession(ownerID)
+      if (closed || !jobs.has(job.id) || jobs.get(job.id)?.retired) throw new Error("Helper creation cancelled")
+      return job.id
+    } catch (error) {
+      if (jobs.has(job.id)) await removeJob(job.id)
+      throw error
+    }
+  }
   const host: Host = {
     session: async (id) => sessionView(await nativeSession(id)),
     messages: async (id) => {
@@ -137,24 +165,14 @@ export function pluginHost(ctx: PluginContext) {
       guard?.()
       await ctx.session.update({ sessionID: id, metadata: next })
     },
-    createJob: async (purpose = "summary", ownerID, trigger = "auto") => {
-      if (!ownerID) throw new Error("Summary job owner is required")
-      await nativeSession(ownerID)
-      const job = await ctx.session.create({
-        parentID: ownerID, title: purpose === "edit" ? "Context manager summary edit" : "Context manager summary job",
-        agent: purpose === "edit" ? EDIT_AGENT : AGENT,
-        metadata: { context_manager_job: true, context_manager_edit: purpose === "edit" },
-        permissions: [{ action: "*", resource: "*", effect: "deny" }],
-      })
-      jobs.set(job.id, { owner: ownerID, purpose, trigger, running: false, cancelled: false })
-      if (closed) { await ctx.session.remove({ sessionID: job.id }); jobs.delete(job.id); throw new Error("Context manager unloaded while creating a helper") }
-      try { await nativeSession(ownerID) }
-      catch (error) { await ctx.session.remove({ sessionID: job.id }); jobs.delete(job.id); throw error }
-      return job.id
+    createJob: async (...args) => {
+      const pending = createJob(...args)
+      creating.add(pending)
+      try { return await pending } finally { creating.delete(pending) }
     },
     generate: async (id, choice, text, purpose = "summary") => {
       const job = jobs.get(id)
-      if (!job || job.purpose !== purpose) throw new Error("Summary helper is not owned by this plugin generation")
+      if (closed || !job || job.retired || job.purpose !== purpose) throw new Error("Summary helper is not owned by this plugin generation")
       if (job.running) throw new Error("Summary helper already has a pending request")
       job.running = true
       job.cancelled = false
@@ -170,6 +188,7 @@ export function pluginHost(ctx: PluginContext) {
         if (job.budgetError) throw new Error(job.budgetError)
         const current = await nativeSession(id)
         const messages = await ctx.session.context({ sessionID: id })
+        if (closed || !jobs.has(id) || job.cancelled) throw new Error("Summary cancelled")
         const start = messages.findIndex((message) => message.id === admitted.id && message.type === "user")
         if (start < 0) throw new Error("Summary input was not delivered")
         const response = messages.slice(start + 1)
@@ -187,29 +206,26 @@ export function pluginHost(ctx: PluginContext) {
       } finally { job.running = false }
     },
     abort: async (id) => { const job = jobs.get(id); if (job) job.cancelled = true; await nativeSession(id); await ctx.session.interrupt({ sessionID: id, resume: false }) },
-    remove: async (id) => {
-      if (!jobs.has(id)) throw new Error("Only owned summary helpers can be removed")
-      await ctx.session.remove({ sessionID: id })
-      jobs.delete(id)
-    },
+    remove: removeJob,
   }
   return {
     host, nativeSession,
-    owns: (id: string, owner: string) => jobs.get(id)?.owner === owner,
-    manualJob: (id: string) => jobs.get(id)?.trigger === "manual",
-    budgetFailure: (id: string, message: string) => { const job = jobs.get(id); if (job) job.budgetError = message },
-    moved: async (owner: string) => {
-      await Promise.all([...jobs].filter(([, job]) => job.owner === owner).map(async ([id, job]) => { job.cancelled = true; await host.remove(id) }))
+    owns: (id: string, owner: string, forRemoval = false) => {
+      const job = jobs.get(id)
+      return job?.owner === owner && (forRemoval || !job.retired)
     },
-    deleted: (id: string) => {
+    manualJob: (id: string) => jobs.get(id)?.trigger === "manual" && !jobs.get(id)?.retired,
+    budgetFailure: (id: string, message: string) => { const job = jobs.get(id); if (job) job.budgetError = message },
+    moved: removeOwned,
+    deleted: async (id: string) => {
       jobs.delete(id)
-      for (const [jobID, job] of jobs) if (job.owner === id) { job.cancelled = true; jobs.delete(jobID) }
+      await removeOwned(id)
     },
     close: async () => {
       closed = true
       activity.close()
-      await Promise.allSettled([...loading.values()])
-      const results = await Promise.allSettled([...jobs.keys()].map(async (id) => { await ctx.session.remove({ sessionID: id }); jobs.delete(id) }))
+      await Promise.allSettled([...loading.values(), ...creating])
+      const results = await Promise.allSettled([...jobs.keys()].map(removeJob))
       if (results.some((result) => result.status === "rejected")) throw new Error("Some owned helpers could not be removed during plugin cleanup")
     },
   }

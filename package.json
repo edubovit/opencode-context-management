@@ -1,9 +1,9 @@
 {
   "name": "opencode-context-manager",
-  "version": "4.8.0",
+  "version": "4.8.1",
   "private": true,
   "type": "module",
-  "engines": { "opencode": ">=2.2.5 <3", "node": ">=22" },
+  "engines": { "opencode": ">=2.3.2 <3", "node": ">=22" },
   "exports": { ".": "./src/server.ts", "./server": "./src/server.ts", "./tui": "./src/tui.tsx", "./rpc": "./src/rpc.ts" },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -17,31 +17,28 @@
     "test:upgrade": "tsx script/upgrade-smoke.ts"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.8.0 <0.9",
-    "@opentui/solid": ">=0.8.0 <0.9",
-    "solid-js": ">=1.9.16 <2"
+    "@opentui/core": ">=0.8.4 <0.9",
+    "@opentui/solid": ">=0.8.4 <0.9",
+    "solid-js": ">=1.9.17 <2"
   },
   "dependencies": {
-    "effect": "4.0.6",
+    "effect": "4.1.0",
     "gpt-tokenizer": "4.1.0",
     "gpt-tokenizer-legacy": "npm:gpt-tokenizer@4.0.0",
-    "@opencode/ai": "2.2.5",
-    "@opencode/client": "2.2.5",
-    "@opencode/plugin": "2.2.5",
+    "@opencode/ai": "2.3.2",
+    "@opencode/client": "2.3.2",
+    "@opencode/plugin": "2.3.2",
     "zod": "4.6.7"
-  },
-  "overrides": {
-    "seroval": "1.7.6"
   },
   "devDependencies": {
     "@lydell/node-pty": "1.2.0-beta.18",
     "@xterm/headless": "6.0.0",
-    "@opencode/theme": "2.2.5",
-    "@opentui/core": "0.8.0",
-    "@opentui/solid": "0.8.0",
+    "@opencode/theme": "2.3.2",
+    "@opentui/core": "0.8.4",
+    "@opentui/solid": "0.8.4",
     "@types/node": "26.6.6",
-    "bun": "1.4.4",
-    "solid-js": "1.9.18",
+    "bun": "1.4.5",
+    "solid-js": "1.9.20",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   }

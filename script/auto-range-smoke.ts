@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
+import { isSessionNotFoundError } from "@opencode/client"
 import { inputBudget } from "../src/auto-state.ts"
-import { settings } from "../src/config.ts"
+import { AGENT, settings } from "../src/config.ts"
 import { remoteHost } from "../src/control.ts"
 import { Controller } from "../src/controller.ts"
 import { contentTokens } from "../src/metrics.ts"
@@ -14,7 +15,7 @@ assert.ok(executable && path.isAbsolute(executable), "Pass the absolute path to 
 
 const test = await fixture(executable, process.argv[3])
 const checks: string[] = []
-const evidence: { scenario: string; tokens: number[]; selected: string[]; helperRequests: number; mainRequests: number }[] = []
+const evidence: { scenario: string; tokens: number[]; selected: string[]; helperID: string; helperRequests: number; mainRequests: number }[] = []
 let passed = false
 
 function padded(marker: string, target: number, basis: TokenBasis) {
@@ -49,14 +50,15 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
     const active = `AUTO_RANGE_${name}_ACTIVE_REQUEST`
     const summary = `AUTO_RANGE_${name}_SUMMARY: The selected synthetic turns contained repetitive padding and no additional facts.`
     const admissions: { id: string; text: string }[] = []
+    const scenarioStart = test.calls.length
     const mainCalls = () => test.calls.filter(call => call.scope.sessionID === session.id)
-    const helperCalls = () => test.calls.filter(call => call.scope.parentID === session.id)
+    let jobID: string | undefined
     const wait = async () => {
-      await test.client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60000) })
+      await test.client.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60000) })
       assert.equal((await test.client.session.get({ sessionID: session.id })).outcome, "succeeded")
     }
     test.respond((wire, scope) => {
-      if (scope.parentID === session.id) return summary
+      if (scope.sessionID === jobID) return summary
       if (scope.sessionID !== session.id) return undefined
       const last = JSON.stringify(wire.messages.findLast(message => message.role === "user"))
       const index = markers.findIndex(marker => last.includes(marker))
@@ -80,7 +82,7 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
       assert.ok(loaded.blocks.every(block => block.kind === "turn" && block.closed))
       assert.deepEqual(loaded.blocks.map(block => contentTokens(block.messages, basis)), targets.slice(0, index + 1))
       assert.equal(mainCalls().length, index + 1, "Exactly one provider response must complete each priming turn")
-      assert.equal(helperCalls().length, 0)
+      assert.equal(test.calls.length - scenarioStart, index + 1, "No helper may dispatch while priming")
     }
 
     const before = await controller.load()
@@ -117,8 +119,17 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
     if (fallback) assert.match(pause.message, /whole earlier prefix.*one fallback pass/i)
     assert.equal(mainCalls().length, targets.length, "The held request cannot reach the provider before cleanup")
     assert.equal(held.policy.operations.length, 0)
-    assert.equal(helperCalls().length, 1)
-    const firstHelper = helperCalls()[0]
+    assert.equal(test.calls.length - requestStart, 1)
+    const firstHelper = test.calls[requestStart]
+    jobID = firstHelper.scope.sessionID
+    assert.ok(jobID && jobID !== session.id && !firstHelper.scope.parentID)
+    const job = await test.client.session.get({ sessionID: jobID })
+    assert.equal(job.parentID, undefined)
+    assert.equal(job.agent, AGENT)
+    assert.equal(job.metadata?.context_manager_job, true)
+    assert.deepEqual(job.location, session.location)
+    const history = await remote.host.messages(jobID)
+    assert.ok(history.some(message => message.info.sessionID === jobID && message.info.role === "user" && message.parts.some(part => part.type === "text" && part.text.includes(markers[0]))), "The owner-authorized helper history must contain this selected source")
     const range = selectedRange(firstHelper.wire)
     for (const marker of [...markers.slice(0, selectedCount), ...replies.slice(0, selectedCount), ...selected]) assert.ok(range.text.includes(marker), `Selected range is missing ${marker}`)
     for (const marker of [...markers.slice(selectedCount), ...replies.slice(selectedCount), ...untouched, active, admitted.id]) assert.ok(!range.text.includes(marker), `Selected range must exclude ${marker}`)
@@ -130,6 +141,7 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
     barrier.release()
     barrier = undefined
     await wait()
+    await assert.rejects(test.client.session.get({ sessionID: jobID }), isSessionNotFoundError)
     const after = await controller.load()
     assert.equal(after.auto?.pause, undefined)
     assert.equal(after.policy.operations.length, 1, "A detailed-summary review is not a second applied summary")
@@ -144,9 +156,9 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
     assert.deepEqual(after.blocks.slice(1, 1 + targets.length - selectedCount), before.blocks.slice(selectedCount), "Later effective turns remain untouched")
     assert.ok(after.runtime!.budget!.tokens <= threshold)
 
-    const helpers = helperCalls()
+    const helpers = test.calls.slice(requestStart).filter(call => call.scope.sessionID === jobID)
     assert.ok(helpers.length >= 1 && helpers.length <= 2, "Only the initial summary and optional detailed review may call the model")
-    assert.equal(new Set(helpers.map(call => call.scope.sessionID)).size, 1)
+    assert.ok(helpers.every(call => !call.scope.parentID))
     for (const helper of helpers) {
       assert.equal(selectedRange(helper.wire).id, range.id, "Review must retain the same source range")
       assert.equal(helper.wire.tools, undefined)
@@ -169,14 +181,14 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
     assert.deepEqual(rawAfter.filter(message => message.type === "synthetic" || message.type === "compaction"), rawBefore.filter(message => message.type === "synthetic" || message.type === "compaction"))
     assert.equal(rawAfter.filter(message => message.type === "assistant").length, targets.length + 1)
     checks.push(`${name}: exact source selection, one applied compact summary, protected active request resumed once, next-wire replacement and unchanged raw history`)
-    evidence.push({ scenario: name, tokens, selected, helperRequests: helpers.length, mainRequests: mainCalls().length })
+    evidence.push({ scenario: name, tokens, selected, helperID: jobID, helperRequests: helpers.length, mainRequests: mainCalls().length })
   } finally {
     barrier?.release()
     test.respond(() => undefined)
     test.usage(() => undefined)
     try {
       await test.client.session.interrupt({ sessionID: session.id, resume: false })
-      await test.client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(10000) })
+      await test.client.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(10000) })
       await remote.close()
       await test.client.session.remove({ sessionID: session.id })
     } catch (error) {

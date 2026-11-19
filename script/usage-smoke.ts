@@ -6,7 +6,7 @@ import { Storage } from "../src/storage.ts"
 import { hash, operation } from "../src/context.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
-import { settings } from "../src/config.ts"
+import { AGENT, settings } from "../src/config.ts"
 import { fixture } from "./host-fixture.ts"
 import { SummaryBatch } from "../src/batch.ts"
 import { inputEstimate, summaryPrompt } from "../src/summarize.ts"
@@ -33,6 +33,13 @@ const send = async (id: string, text: string) => {
 }
 const accounting = async (controller: Controller) => (await controller.load()).runtime?.budget
 const noHelpers = (input: { messages: unknown }) => /<selected_range_|Only the supplied summary/.test(JSON.stringify(input.messages))
+const verifySummaryJob = async (sessionID: string) => {
+  const job = await test.client.session.get({ sessionID })
+  assert.equal(job.parentID, undefined)
+  assert.equal(job.agent, AGENT)
+  assert.equal(job.metadata?.context_manager_job, true)
+  assert.equal(job.metadata?.context_manager_edit, false)
+}
 try {
   await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some((plugin) => plugin.id === "context-manager" && plugin.state.status === "active"), "plugin activation")
   for (const strategy of ["MANUAL", "AUTO_PER_TURN", "AUTO_SESSION"] as const) {
@@ -282,8 +289,11 @@ try {
     const start = test.calls.length
     await batch.generate()
     assert.ok(batch.ready, JSON.stringify(batch.entries.map((entry) => entry.error)))
-    const sent = test.calls.slice(start).filter((call) => call.scope.parentID === manual.sessionID && noHelpers(call.wire))
-    assert.equal(sent.length, 2)
+    const jobs = batch.entries.map(entry => entry.draft!.jobID)
+    assert.equal(new Set(jobs).size, 2)
+    await Promise.all(jobs.map(verifySummaryJob))
+    const sent = test.calls.slice(start)
+    assert.deepEqual(sent.map(call => call.scope.sessionID).sort(), jobs.sort())
     for (const { wire } of sent) {
       assert.equal(wire.model, "small")
       const content = JSON.stringify(wire.messages)
@@ -297,8 +307,15 @@ try {
 
   test.respond((wire) => noHelpers(wire) ? { error: { status: 400, code: "context_length_exceeded", message: "Fixture provider rejected the oversized summary input" } } : undefined)
   const rejectedStart = test.calls.length
-  await assert.rejects(manual.summarize("brief", loaded.blocks[0].sourceIDs, small), /Fixture provider rejected the oversized summary input/)
-  assert.equal(test.calls.slice(rejectedStart).filter((call) => call.scope.parentID === manual.sessionID && noHelpers(call.wire)).length, 1)
+  const rejectedBarrier = test.parallel(1000)
+  const rejection = assert.rejects(manual.summarize("brief", loaded.blocks[0].sourceIDs, small), /Fixture provider rejected the oversized summary input/)
+  try {
+    await test.until(() => rejectedBarrier.count() === 1, "oversized manual helper reaches provider")
+    const call = test.calls[rejectedStart]
+    await verifySummaryJob(call.scope.sessionID)
+    assert.match(JSON.stringify(call.wire.messages), /MANUAL_FIRST/)
+  } finally { rejectedBarrier.release(); await rejection }
+  assert.equal(test.calls.length, rejectedStart + 1)
   assert.equal((await manual.load()).policy.operations.length, 0)
   assert.deepEqual(await test.client.session.context({ sessionID: manual.sessionID }), original)
   assert.equal((await manual.load()).auto?.pause, undefined)
@@ -309,11 +326,18 @@ try {
   test.usage((wire) => noHelpers(wire) ? { input: 167500, output: 1000, cached: 100000, reasoning: 900 } : { input: 10000, output: 800 })
   await send(automatic.sessionID, "AUTOMATIC_CAPACITY " + "Earlier useful facts. ".repeat(1200))
   const autoStart = test.calls.length
-  await send(automatic.sessionID, "TRIGGER_AUTOMATIC_CAPACITY_CHECK")
+  const autoBarrier = test.parallel(1000)
+  await test.client.session.prompt({ sessionID: automatic.sessionID, text: "TRIGGER_AUTOMATIC_CAPACITY_CHECK" })
+  try {
+    await test.until(() => autoBarrier.count() === 1, "automatic helper reaches provider")
+    const call = test.calls[autoStart]
+    await verifySummaryJob(call.scope.sessionID)
+    assert.match(JSON.stringify(call.wire.messages), /AUTOMATIC_CAPACITY/)
+  } finally { autoBarrier.release() }
+  await test.client.session.wait({ sessionID: automatic.sessionID }, { signal: AbortSignal.timeout(45000) })
   assert.equal((await test.client.session.get({ sessionID: automatic.sessionID })).outcome, "failed")
   const autoCalls = test.calls.slice(autoStart)
   assert.equal(autoCalls.length, 1, "Neither the over-capacity automatic helper follow-up nor the held main request may reach the provider")
-  assert.equal(autoCalls[0].scope.parentID, automatic.sessionID)
   assert.equal((await automatic.load()).policy.operations.length, 0)
   checks.push("automatic helpers still reject provider-anchored oversized follow-ups and never release an oversized main request")
 

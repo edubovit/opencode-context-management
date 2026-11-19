@@ -43,9 +43,12 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
     await keys("\r")
     await test.until(async () => (await controller.load()).policy.operations.at(-1)?.mode === "prune-reason", "UI reasoning prune")
     const revision = (await controller.load()).policy.revision
-    await keys("\x10")
+    await keys("\x0f")
+    await seen("Search sessions and projects")
     await keys("c")
     await keys("\x1b")
+    await seen("Local text")
+    assert.ok(!(await child.text()).includes("Compaction configuration"))
     assert.equal((await controller.load()).policy.revision, revision)
     await keys("\r")
     await seen("Turn reader")

@@ -48,7 +48,13 @@ export function contentTokens(messages: Envelope[], basis: TokenBasis = FALLBACK
 }
 
 export function lastReportedUsage(raw: Envelope[]) {
-  const message = raw.findLast((item) => item.info.role === "assistant" && item.info.tokens.output > 0)?.info
+  const message = raw.findLast(({ info }) => {
+    if (info.role !== "assistant" || info.kind !== "assistant") return false
+    const { input, output, reasoning, cache } = info.tokens
+    const counts = [input, output, reasoning, cache.read, cache.write]
+    const total = counts.reduce((sum, n) => sum + n, 0)
+    return total > 0 && Number.isSafeInteger(total) && counts.every(n => Number.isSafeInteger(n) && n >= 0)
+  })?.info
   if (!message || message.role !== "assistant") return undefined
   const tokens = message.tokens
   return {

@@ -39,6 +39,21 @@ test("generation stays inactive and carries the current model/effort and full ba
   assert.deepEqual(data.removed, [draft.jobID])
 })
 
+test("a visibility-only reasoning reduction can be saved and restored without rewriting the legacy preimage", async t => {
+  const { data, controller, ids } = await setup(t)
+  const assistant = data.messages[1]
+  assert.equal(assistant.info.role, "assistant")
+  assistant.info.retainReasoning = true
+  const before = structuredClone(assistant)
+  await controller.pruneRanges([ids], { reasoning: true })
+  const pruned = (await controller.load()).blocks[0]
+  assert.equal(pruned.reasonPruned, true)
+  assert.deepEqual(pruned.messages[1].parts, before.parts)
+  await assert.rejects(controller.pruneRanges([ids], { reasoning: true }), /No eligible/)
+  await controller.restoreRanges([ids])
+  assert.deepEqual((await controller.load()).blocks[0].messages[1], before)
+})
+
 test("checked writes send only the strict revision/fingerprint RPC precondition", async t => {
   const { host, controller, ids } = await setup(t)
   const update = host.update
