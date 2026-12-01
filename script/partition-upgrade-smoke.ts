@@ -32,10 +32,11 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
   const nativeHistory = () => test.client.session.context({ sessionID })
   const ledger = async () => (await test.client.session.get({ sessionID })).metadata?.[KEY]
   const raw = await nativeHistory()
-  const probe = async () => {
+  const control = await test.client.session.create({ location, model: info.model })
+  const probe = async (id = sessionID) => {
     const start = test.calls.length
-    await test.client.session.generate({ sessionID, prompt: "PARTITION_UPGRADE_PROBE" }, { signal: AbortSignal.timeout(60000) })
-    const calls = test.calls.slice(start).filter(call => call.scope.sessionID === sessionID)
+    await test.client.session.generate({ sessionID: id, prompt: "PARTITION_UPGRADE_PROBE" }, { signal: AbortSignal.timeout(60000) })
+    const calls = test.calls.slice(start).filter(call => call.scope.sessionID === id)
     assert.equal(calls.length, 1)
     assert.equal(calls[0].wire.model, "fixture")
     assert.deepEqual(await nativeHistory(), raw)
@@ -45,6 +46,8 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
   const controller = new old.Controller(oldRemote.host, sessionID, oldConfig.settings((await oldRemote.load()).settings), oldRemote.artifacts)
   try {
     const original = await controller.load()
+    const oldDefaults = await probe(control.id)
+    assert.deepEqual(oldDefaults.messages.map(m => m.role), ["system", "user"])
     const originalWire = await probe()
     assert.match(JSON.stringify(originalWire.messages), /REASON_1/)
     assert.match(JSON.stringify(originalWire.messages), /MIDDLE_1/)
@@ -78,6 +81,8 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
     }
 
     return async () => {
+      const defaults = await probe(control.id)
+      assert.deepEqual(defaults.messages.map(m => m.role), ["system", "user"])
       const remote = remoteHost(test.client, sessionID)
       const current = new Controller(remote.host, sessionID, settings((await remote.load()).settings), remote.artifacts)
       try {
@@ -86,7 +91,9 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
           const actual = await current.load()
           assert.deepEqual(actual.blocks, blocks)
           assert.equal(actual.fingerprint, original.fingerprint)
-          assert.deepEqual(await probe(), wire)
+          assert.deepEqual(wire.messages[0], oldDefaults.messages[0])
+          assert.deepEqual(wire.tools, oldDefaults.tools)
+          assert.deepEqual(await probe(), { ...wire, tools: defaults.tools, messages: [defaults.messages[0], ...wire.messages.slice(1)] })
           assert.deepEqual(await ledger(), actual.policy)
           return actual.policy
         }

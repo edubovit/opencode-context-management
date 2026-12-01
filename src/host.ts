@@ -13,7 +13,7 @@ import { rememberPolicy, revertPolicy } from "./revert.ts"
 export type PluginContext = Parameters<Plugin.Plugin["setup"]>[0]
 
 export function pluginHost(ctx: PluginContext) {
-  const activity = new Activity((sessionID) => ctx.session.wait({ sessionID }))
+  const activity = new Activity((sessionID, signal) => ctx.session.wait({ sessionID }, { signal }))
   const jobs = new Map<string, { owner: string; purpose: "summary" | "edit"; trigger: HelperTrigger; running: boolean; cancelled: boolean; retired?: boolean; removing?: Promise<void>; budgetError?: string }>()
   const creating = new Set<Promise<string>>()
   const loading = new Map<string, Promise<SessionInfo>>()
@@ -22,6 +22,7 @@ export function pluginHost(ctx: PluginContext) {
     if (!target.fork || seen.has(target.id)) throw new Error("Fork ledger does not belong to a verified ancestor")
     seen.add(target.id)
     const source = await ctx.session.get({ sessionID: target.fork.sessionID })
+    if (seen.has(source.id)) throw new Error("Fork ledger does not belong to a verified ancestor")
     const prior = policy.sessionID === source.id ? policy : await inherited(source, policy, seen)
     const [native, copied] = await Promise.all([ctx.session.context({ sessionID: source.id }), ctx.session.context({ sessionID: target.id })])
     return inheritFork(source, native, target, copied, prior)
@@ -201,7 +202,9 @@ export function pluginHost(ctx: PluginContext) {
           if (part.error) throw new Error(`Summarizer failed: ${part.error.type}: ${part.error.message}`)
           if (part.finish !== "stop" || !part.time.completed) throw new Error(`Summarizer did not finish successfully (${part.finish ?? "unfinished"})`)
         }
-        if (response.some((message) => message.type === "user" || message.type === "synthetic")) throw new Error("Summary helper received another input before result extraction")
+        const lastIdle = messages.slice(0, start).findLastIndex((message) => message.type === "idle")
+        if (messages.slice(lastIdle + 1).some((message) => message.id !== admitted.id && (message.type === "user" || message.type === "synthetic")))
+          throw new Error("Summary helper received another input before result extraction")
         return reply.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n\n")
       } finally { job.running = false }
     },

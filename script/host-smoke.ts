@@ -391,18 +391,33 @@ try {
   await send(moved, "MOVE_ROOT EXERCISE_TOOL")
   await moved.prune((await moved.load()).blocks[0].sourceIDs, { reasoning: true })
   const orphanCandidate = await rpc.createJob({ sessionID: moved.sessionID, purpose: "summary" }, { location: { directory: test.project } })
+  const child = await test.client.session.create({ parentID: moved.sessionID, metadata: { unrelated: "child-value" } })
+  await test.client.session.prompt({ sessionID: child.id, text: "MOVE_CHILD_SOURCE" })
+  await test.client.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(45000) })
+  const observer = remoteHost(test.client, child.id, true)
+  const beforeMove = await observer.load()
+  assert.ok(beforeMove.messages.some(m => m.parts.some(p => p.type === "text" && p.text === "MOVE_CHILD_SOURCE")))
   const destination = path.join(test.root, "moved")
   await mkdir(destination)
   await test.client.session.move({ sessionID: moved.sessionID, directory: destination })
-  await test.client.session.wait({ sessionID: moved.sessionID })
-  await test.until(async () => (await test.client.session.get({ sessionID: moved.sessionID })).location.directory === destination, "session move")
+  for (const sessionID of [moved.sessionID, child.id]) {
+    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
+    await test.until(async () => (await test.client.session.get({ sessionID })).location.directory === destination, "session family move")
+  }
+  await assert.rejects(rpc.observe({ sessionID: child.id }, { location: { directory: test.project } }), { type: "rejected", message: "Session location changed; reopen the observer" })
+  const afterMove = await observer.load()
+  assert.deepEqual(afterMove.session.metadata, beforeMove.session.metadata)
+  assert.deepEqual(afterMove.messages.slice(0, beforeMove.messages.length), beforeMove.messages)
+  assert.deepEqual(afterMove.messages.slice(beforeMove.messages.length).map(m => m.info.kind), ["location-switched", "idle"])
+  assert.equal((await test.client.session.get({ sessionID: child.id })).parentID, moved.sessionID)
+  await observer.close()
   await test.until(async () => test.client.session.get({ sessionID: orphanCandidate }).then(() => false, error => {
     if (!isSessionNotFoundError(error)) throw error
     return true
   }), "moved helper cleanup")
   await send(moved, "Request after moving the session")
   assert.ok(!JSON.stringify(test.requests.at(-1)?.messages).includes("REASONING_FIXTURE"))
-  checks.push("session movement preserves policy, routes RPC by session location and cleans old helpers")
+  checks.push("session family move preserves policy and child history, reroutes the observer, rejects the stale location and cleans old helpers")
 
   await test.client.session.prompt({ sessionID: stopped.sessionID, text: "RELOAD_WHILE_PAUSED" })
   const oldPause = await test.until(async () => (await stopped.host.auto!.state(stopped.sessionID)).pause, "reload gate")

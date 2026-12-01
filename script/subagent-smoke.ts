@@ -89,7 +89,7 @@ const cleanedHelpers = async (owner: string, start: number) => {
 }
 const sawReport = (owner: string, worker: string) => test.calls.some(call => {
   const content = call.wire.messages.findLast(message => message.role === "user")?.content
-  return call.scope.sessionID === owner && typeof content === "string" && content.includes(`<subagent sessionID="${worker}" state="completed"`)
+  return call.scope.sessionID === owner && typeof content === "string" && content.startsWith(`<background-result kind="subagent" sessionID="${worker}" state="completed"`) && content.endsWith("</background-result>")
 })
 const verifyLeaf = async (id: string, start: number) => {
   await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })

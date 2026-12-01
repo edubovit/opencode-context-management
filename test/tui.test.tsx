@@ -42,7 +42,7 @@ async function setup(t: { after(fn: () => Promise<void>): void }, width = 140, h
   let inputMode = "context-manager"
   const [theme, setTheme] = createSignal(themeFixture())
   const api = {
-    app: { version: "2.3.2" }, keymap: { mode: { current: () => inputMode, push: () => () => {} } },
+    app: { version: "2.4.3" }, keymap: { mode: { current: () => inputMode, push: () => () => {} } },
     theme: new Proxy(theme(), { get: (_, key) => Reflect.get(theme(), key) }),
     ui: { toast: { show: () => {} }, router: { navigate: (route: { type: string }) => { navigations.push(route.type) } } },
   } as unknown as InspectorUI

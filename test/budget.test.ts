@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { Message } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { budgetScope, budgetUnits, estimateBudget, localTokens, prepareBudget, recordRequest, budgetStateSchema, type BudgetIdentity, type BudgetState } from "../src/budget.ts"
-import { FALLBACK_BASIS } from "../src/tokens.ts"
+import { FALLBACK_BASIS, tokenCount } from "../src/tokens.ts"
 
 const identity: BudgetIdentity = { scope: "scope", agent: "build", model: { providerID: "fixture", id: "model" } }
 const system = [{ text: "System instructions" }]
@@ -212,6 +212,21 @@ test("chronological tool declarations count schemas and removals without tokeniz
   assert.notEqual(opaque.key, first.key)
   assert.equal(opaque.tokens, first.tokens)
   assert.doesNotMatch(JSON.stringify([first, opaque, long]), /private|Read visible data/)
+})
+
+test("multi-parameter freeform updates account for the selected text field and calls retain object input", () => {
+  const inputSchema = { type: "object", required: ["query", "language"], properties: { query: { type: "string" }, language: { type: "string" } } }
+  const declaration = (field: string) => Message.make(Message.tools({
+    add: [{ name: "lookup", description: "Look up a query", inputSchema, freeform: { type: "text", field } }],
+  }))
+  const input = { query: "example", language: "en" }
+  const messages = (field: string) => [declaration(field), Message.assistant([{ type: "tool-call", id: "call", name: "lookup", input }])]
+  const first = budgetUnits(messages("query"), [], {}, FALLBACK_BASIS)
+  const second = budgetUnits(messages("language"), [], {}, FALLBACK_BASIS)
+  assert.notEqual(first.at(-2)?.key, second.at(-2)?.key)
+  assert.ok(first.at(-2)!.tokens > 0)
+  assert.deepEqual(first.at(-1), second.at(-1))
+  assert.equal(first.at(-1)?.tokens, tokenCount(JSON.stringify(input)))
 })
 
 test("tokenizer upgrades exclude old usage until a fresh current-codec request is paired", () => {

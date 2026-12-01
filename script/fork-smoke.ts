@@ -9,7 +9,7 @@ import { terminal } from "./terminal.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
 import { AGENT, KEY, VERSION, settings } from "../src/config.ts"
-import { emptyPolicy, hash, type Block } from "../src/context.ts"
+import { emptyPolicy, hash, readPolicy, type Block } from "../src/context.ts"
 import { contentTokens } from "../src/metrics.ts"
 import { tokenCount } from "../src/tokens.ts"
 import { ContextManager } from "../src/rpc.ts"
@@ -82,10 +82,14 @@ async function verifyFork(parentID: string, label: string, before?: string) {
   const start = performance.now()
   const fork = await test.client.session.fork({ sessionID: parentID, ...(before ? { before } : {}) })
   sessions.add(fork.id)
+  const passive = await info(fork.id)
+  assert.ok(passive.metadata?.[KEY], "Fork hook must write child-owned policy before any child inspector runs")
+  const saved = readPolicy(passive)
   const child = await controller(fork.id)
   const childView = await child.load()
   const forkMs = Math.round(performance.now() - start)
   assert.equal(childView.policy.sessionID, fork.id)
+  assert.deepEqual(childView.policy, saved)
   assert.equal(childView.session.metadata?.unrelated, "KEEP")
   assert.deepEqual(meaning(childView.blocks), meaning(expected))
   const childNative = await native(fork.id)
@@ -122,6 +126,21 @@ try {
   await verifyFork(compact.sessionID, "compact/empty", users[0].id)
   await verifyFork(full, "fork-of-fork/full")
   checks.push("full/partial/empty forks preserve eligible layers and native cutoffs; nested forks continue independently")
+
+  const invalid = await seed("MISMATCH")
+  await summarize(invalid, 0)
+  const invalidSource = await info(invalid.sessionID)
+  const invalidPolicy = readPolicy(invalidSource)
+  invalidPolicy.operations[0].beforeHash = "0".repeat(64)
+  const metadata = JSON.parse(JSON.stringify({ ...invalidSource.metadata, [KEY]: invalidPolicy }))
+  await test.client.session.update({ sessionID: invalid.sessionID, metadata })
+  const mismatched = await test.client.session.fork({ sessionID: invalid.sessionID })
+  sessions.add(mismatched.id)
+  assert.deepEqual((await info(mismatched.id)).metadata, metadata)
+  await assert.rejects(controller(mismatched.id), /Saved range content changed/)
+  assert.deepEqual((await info(mismatched.id)).metadata, metadata)
+  assert.deepEqual((await info(invalid.sessionID)).metadata, metadata)
+  checks.push("native fork succeeds with an invalid saved range but neither hook nor inspection grants ownership or repairs the mismatching ledger")
 
   const nested = await seed("NESTED", true)
   await nested.prune((await nested.load()).blocks[0].sourceIDs, { reasoning: true, tools: "all" })
@@ -176,7 +195,14 @@ try {
   await test.restart()
   await send(full, "FORK_AFTER_RESTART")
   await send(compact.sessionID, "PARENT_AFTER_RESTART")
+  const untouched = await test.client.session.fork({ sessionID: compact.sessionID })
+  sessions.add(untouched.id)
+  const beforeRemoval = readPolicy(await info(untouched.id))
+  assert.ok(beforeRemoval.operations.some(op => op.mode === "compact"))
   await test.client.session.remove({ sessionID: compact.sessionID })
+  assert.deepEqual((await (await controller(untouched.id)).load()).policy, beforeRemoval)
+  await send(untouched.id, "FIRST_USE_AFTER_PARENT_DELETION")
+  assert.match(JSON.stringify(requests(untouched.id).at(-1)!.wire.messages), /Context manager compact summary/)
   await send(full, "FORK_AFTER_PARENT_DELETION")
   const afterRemoval = await controller(full)
   await afterRemoval.restoreRanges([(await afterRemoval.load()).blocks[0].sourceIDs])

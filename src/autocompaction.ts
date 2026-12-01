@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { Controller, type Loaded } from "./controller.ts"
 import type { Host } from "./host-contract.ts"
-import type { ModelChoice, Session } from "./model.ts"
-import { AUTO_KEY, STRATEGIES, inputBudget, strategy, type AutoCommand, type AutoControl, type AutoState, type AutoWarning, type Expected, type Pause } from "./auto-state.ts"
+import type { Model, ModelChoice, Session } from "./model.ts"
+import { AUTO_KEY, STRATEGIES, inputBudget, strategy, unavailableLimits, type AutoCommand, type AutoControl, type AutoState, type AutoWarning, type Expected, type Pause } from "./auto-state.ts"
 import { AGENT, EDIT_AGENT, KEY, type Settings } from "./config.ts"
 import { append, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, splitOperation, summaryRangeStart, type Block, type Envelope, type Policy } from "./context.ts"
 import { contentTokens, distribution } from "./metrics.ts"
@@ -14,6 +14,7 @@ import { LastResort, lastResortRange } from "./last-resort.ts"
 
 type Gate = {
   sessionID: string; pause: Pause; readonly fingerprint: string; basis: TokenBasis
+  inheritedModel: ModelChoice
   protectedHash: string
   activeIDs: ReadonlySet<string>
   estimate?: (policy: Policy) => number | BudgetReading
@@ -106,8 +107,9 @@ export class Autocompaction implements AutoControl {
     return loaded
   }
 
-  async beforeRequest(messages: Envelope[], input?: { model: ModelChoice; protectedIDs: string[]; estimate: (policy: Policy) => number | BudgetReading; valid?: () => Promise<boolean> }) {
+  async beforeRequest(messages: Envelope[], input?: { model: ModelChoice; effectiveModel?: Model | null; protectedIDs: string[]; estimate: (policy: Policy) => number | BudgetReading; valid?: () => Promise<boolean> }) {
     if (this.closed) throw new Error("Context manager has been unloaded")
+    if (input?.effectiveModel === null) throw new Error(unavailableLimits(input.model))
     const user = messages.findLast((message) => message.info.role === "user")?.info
     const sessionID = user?.sessionID ?? messages[0]?.info.sessionID
     if (!sessionID || (user && [AGENT, EDIT_AGENT, "title", "summary", "compaction"].includes(user.agent))) return
@@ -115,8 +117,8 @@ export class Autocompaction implements AutoControl {
     if (session.metadata?.context_manager_job) return
     const choice = input?.model ?? (user?.role === "user" ? user.model : undefined)
     if (!choice) return
-    const model = (await this.host.models()).find((model) => model.id === choice.modelID && model.providerID === choice.providerID)
-    if (!model) throw new Error("Autocompaction cannot find the active model's limits")
+    const model = input?.effectiveModel ?? (await this.host.models()).find((model) => model.id === choice.modelID && model.providerID === choice.providerID)
+    if (!model) throw new Error(unavailableLimits(choice))
     const budget = inputBudget(model, this.config.autocompaction.headroom)
     const basis = tokenBasis(choice, model, this.config.tokenizer)
     const blocks = project(activeMessages(messages), readPolicy(session))
@@ -138,7 +140,7 @@ export class Autocompaction implements AutoControl {
     if (await this.host.idle(session.id)) throw new Error("The host stopped before context suspension could be acquired")
     if (this.closed) throw new Error("Context manager unloaded before context suspension could be acquired")
     const gate: Gate = {
-      sessionID: session.id, active: true, resolve, reject, basis, activeIDs,
+      sessionID: session.id, active: true, resolve, reject, basis, activeIDs, inheritedModel: choice,
       fingerprint: historyHash(raw), protectedHash: historyHash(protectedTurn.flatMap((block) => block.messages)), estimate: input?.estimate, valid: input?.valid,
       pause: { id: randomUUID(), userID: protectedTurn[0].sourceIDs[0], protectedIDs: protectedTurn.flatMap((block) => block.sourceIDs), phase: strategy(session) === "MANUAL" ? "manual" : "auto", tokens, ...(typeof estimate === "number" ? {} : { accounting: estimate }), ...budget, message: "Context threshold exceeded. Reduce earlier history; active execution input and the final active subturn are protected." },
     }
@@ -159,7 +161,9 @@ export class Autocompaction implements AutoControl {
 
   private start(gate: Gate, mode: Exclude<AutoState["strategy"], "MANUAL">, choice?: ModelChoice) {
     gate.pause.phase = "auto"
-    void this.automatic(gate, mode, choice).catch((error) => {
+    const helper = this.config.summarizer
+    const model = choice ?? (helper.modelID ? undefined : { ...gate.inheritedModel, variant: helper.variant ?? gate.inheritedModel.variant })
+    void this.automatic(gate, mode, model).catch((error) => {
       if (!gate.active) return
       gate.active = false
       gate.reject(new Error(`Automatic context reduction failed: ${error instanceof Error ? error.message : String(error)}`))

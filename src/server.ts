@@ -15,7 +15,7 @@ import { protectedMessages } from "./history.ts"
 import { projectRequest } from "./projection.ts"
 import { FALLBACK_BASIS, tokenBasis, type TokenBasis } from "./tokens.ts"
 import { budgetScope, budgetUnits, estimateBudget, prepareBudget, recordRequest } from "./budget.ts"
-import { inputBudget, type AutoWarning } from "./auto-state.ts"
+import { inputBudget, unavailableLimits, type AutoWarning } from "./auto-state.ts"
 import { summaryProgress, updateProgress, type ProgressParts } from "./summary-progress.ts"
 
 export async function setupServer(ctx: PluginContext, store = new Storage(ctx.location.directory), logWarning: (warning: AutoWarning) => void | Promise<void> = warning => { console.warn("Context manager last resort:", JSON.stringify(warning)) }) {
@@ -172,22 +172,29 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       event.messages = projectRequest(native, raw, incoming, currentPolicy, event.model)
       return
     }
-    const model = (await ctx.model.list()).data.find((entry) => entry.id === event.model.id && entry.providerID === event.model.providerID)
+    const lookup = async () => (await ctx.model.list()).data.find((entry) => entry.id === event.model.id && entry.providerID === event.model.providerID)
+    const model = await lookup()
     const choice = { providerID: event.model.providerID, modelID: event.model.id, variant: event.model.variant }
-    const basis = tokenBasis(choice, model && modelView(model), config.tokenizer)
+    const effectiveModel = model && modelView(model)
+    const basis = tokenBasis(choice, effectiveModel, config.tokenizer)
     const provider = (await ctx.provider.get({ providerID: event.model.providerID })).data
     const changes = incoming.flatMap((message, index) => message.role === "system" && message.tools ? [[index, message.tools]] : [])
     const toolUpdates = changes.length ? hash({ changes, tools: event.tools }) : undefined
+    const effortUpdates = incoming.flatMap((message, index) => message.role === "system" && message.content.length === 1 && message.content[0].type === "effort" ? [[index, message.content[0]]] : [])
     const definition = (value: { canonical?: string; package?: string; settings?: unknown; headers?: unknown; body?: unknown; compatibility?: unknown } | undefined) => value && ({ canonical: value.canonical, package: value.package, settings: value.settings, headers: value.headers, body: value.body, compatibility: value.compatibility })
     const requestScope = (selected: typeof model, configured: typeof provider) => budgetScope({ model: event.model, agent: event.agent }, basis, {
-      hostVersion: ctx.app.version, historyEpoch: currentPolicy.epoch, toolUpdates,
+      hostVersion: ctx.app.version, historyEpoch: currentPolicy.epoch, toolUpdates, effortUpdates: effortUpdates.length ? effortUpdates : undefined,
       provider: { ...definition(configured), integrationID: configured.integrationID },
       model: { ...definition(selected), modelID: selected?.modelID, capabilities: selected?.capabilities, variant: selected?.variants.find((variant) => variant.id !== "default" && variant.id === event.model.variant) },
       overrides: Object.fromEntries(Object.entries(event.options).filter(([key]) => key !== "maxTokens")),
     })
     const scope = requestScope(model, provider)
+    const selection = (session: typeof current) => hash([session.agent, session.model?.providerID, session.model?.id, session.model?.variant ?? "default"])
+    const initialSelection = selection(current)
     const valid = async () => {
-      const selected = (await ctx.model.list()).data.find((entry) => entry.id === event.model.id && entry.providerID === event.model.providerID)
+      if (selection(await ctx.session.get({ sessionID: event.sessionID })) !== initialSelection) return false
+      const selected = await lookup()
+      if (!selected) return false
       const configured = (await ctx.provider.get({ providerID: event.model.providerID })).data
       return requestScope(selected, configured) === scope && hash(selected?.limit) === hash(model?.limit)
     }
@@ -210,7 +217,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       const projected = request(historical)
       return { messages: projected.messages, policy: projected.key }
     })
-    await saveBudget(event.sessionID, state)
+    if (model) await saveBudget(event.sessionID, state)
     const units = (policy: ReturnType<typeof readPolicy>) => {
       const current = request(policy)
       return current.units ??= budgetUnits(current.messages, event.system, event.tools, basis)
@@ -225,16 +232,20 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       budget: estimate(currentPolicy),
     }
     if (helper) {
-      if (!model) throw new Error("Summary model limits are unavailable")
-      const budget = inputBudget(modelView(model), 0)
+      if (!effectiveModel) {
+        const message = unavailableLimits(choice)
+        adapter.budgetFailure(event.sessionID, message)
+        throw new Error(message)
+      }
+      const budget = inputBudget(effectiveModel, 0)
       if (capture.budget!.tokens > budget.inputLimit) {
         const message = `Summary request budget ${capture.budget!.tokens} exceeds helper input capacity ${budget.inputLimit}; choose a larger model or prune first`
         adapter.budgetFailure(event.sessionID, message)
         throw new Error(message)
       }
     } else {
-      await store.saveCapture(capture)
-      await auto.beforeRequest(raw, { model: choice, protectedIDs: [...protectedMessages(native)], estimate, valid })
+      if (model) await store.saveCapture(capture)
+      await auto.beforeRequest(raw, { model: choice, effectiveModel: effectiveModel ?? null, protectedIDs: [...protectedMessages(native)], estimate, valid })
     }
     const policy = readPolicy(sessionView(await requireSession(event.sessionID)))
     event.messages = request(policy).messages
@@ -245,17 +256,34 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     if (!helper) await store.saveCapture(capture)
   }
   await ctx.session.hook("context", (event) => context(event, true))
+  await ctx.session.hook("fork", async ({ sessionID }) => {
+    try { await adapter.nativeSession(sessionID) }
+    catch (error) { if (!closed) console.error("Context manager fork initialization:", errorMessage(error)) }
+  })
   await ctx.session.hook("generate", (event) => context(event, false))
   await ctx.session.hook("compaction", () => { throw new Error("Context manager owns compaction. Set compaction.auto to false and use /context-manager, not native /compact.") })
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.status !== "completed" || event.result.metadata?.truncated === true) return
     const content = typeof event.result.content === "string" ? [{ type: "text" as const, text: event.result.content }] : event.result.content ?? []
-    if (!content.length) return
-    const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n\n")
-    if (spills(text, config.spill)) {
-      const outputPath = await store.spill(text)
-      event.result = { ...event.result, content: [{ type: "text", text: spillPreview(text, config.spill, outputPath) }, ...content.filter((part) => part.type !== "text")], metadata: { ...event.result.metadata, truncated: true, outputPath } }
-    } else event.result = { ...event.result, metadata: { truncated: false, ...event.result.metadata } }
+    const parts = content.filter(part => part.type === "text")
+    if (!parts.length) return
+    const output = event.result.output
+    if (output !== undefined && content.length === 1) {
+      try { if (parts[0].text === (typeof output === "string" ? output : JSON.stringify(output) ?? String(output))) return }
+      catch { return }
+    }
+    const text = parts.map(part => part.text).join("\n\n")
+    const spill = spills(text, config.spill)
+    if (!spill && event.result.metadata?.truncated === false) return
+    const native = await ctx.session.context({ sessionID: event.sessionID }, { signal: stop.signal }).catch(() => [])
+    const owner = native.find(message => message.id === event.messageID)
+    if (owner?.type !== "assistant" || !owner.content.some(part => part.type === "tool" && part.id === event.id && !part.executed && part.state.status === "running")) return
+    if (!spill) {
+      event.result = { ...event.result, metadata: { ...event.result.metadata, truncated: false } }
+      return
+    }
+    const outputPath = await store.spill(text)
+    event.result = { ...event.result, content: [{ type: "text", text: spillPreview(text, config.spill, outputPath) }, ...content.filter((part) => part.type !== "text")], metadata: { ...event.result.metadata, truncated: true, outputPath } }
   })
   await store.cleanupOutputs()
   const listening = (async () => {
@@ -265,8 +293,6 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
         if (live) updateProgress(live.parts, event.data.assistantMessageID, event.type.startsWith("session.text.") ? "text" : "reasoning",
           event.data.ordinal, "delta" in event.data ? event.data.delta : event.data.text, live.tokenizer, "text" in event.data)
       }
-      if (event.type === "session.forked" && event.location?.directory === ctx.location.directory)
-        void adapter.nativeSession(event.data.sessionID).catch((error: unknown) => { if (!closed) console.error("Context manager fork initialization:", errorMessage(error)) })
       if (event.type === "session.viewed" && event.location?.directory === ctx.location.directory)
         void adapter.nativeSession(event.data.sessionID).catch((error: unknown) => { if (!closed) console.error("Context manager revert reconciliation:", errorMessage(error)) })
       if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed" || event.type === "session.execution.succeeded") auto.cancel(event.data.sessionID)

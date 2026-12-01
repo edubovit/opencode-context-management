@@ -1,7 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Activity } from "../src/activity.ts"
+import { pluginHost } from "../src/host.ts"
 import { protectedMessages } from "../src/history.ts"
+import { mockContext } from "./host-mock.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 
 test("idle observation is fresh, coalesces busy waits, and never turns a timeout into idle", async () => {
@@ -45,4 +47,26 @@ test("all steered inputs since the last idle boundary are protected", () => {
   assert.deepEqual([...protectedMessages([...native, user, { ...user, id: "msg_steer" }])], ["msg_next", "msg_steer"])
   assert.deepEqual([...protectedMessages([user, ...native.slice(0, 3)])], [user.id, ...native.slice(0, 3).map((message) => message.id)])
   assert.deepEqual([...protectedMessages([{ id: "msg_synthetic", type: "synthetic", text: "Work", time: { created: 1 } }])], ["msg_synthetic"])
+})
+
+test("a busy observation times out locally; unloading cancels its underlying host wait", async () => {
+  let calls = 0
+  let waitSignal: AbortSignal | undefined
+  const { context, state } = mockContext()
+  context.session.wait = async (_input, options) => {
+    calls++
+    const signal = options?.signal
+    assert.ok(signal, "the native wait must receive the plugin lifetime signal")
+    waitSignal = signal
+    return new Promise<void>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+  }
+  const adapter = pluginHost(context)
+  assert.equal(await adapter.host.idle("ses_busy"), false)
+  assert.equal(waitSignal?.aborted, false)
+  const observer = assert.rejects(adapter.host.idle("ses_busy"), /closed/)
+  await adapter.close()
+  await observer
+  assert.equal(waitSignal.aborted, true)
+  assert.equal(calls, 1)
+  assert.deepEqual(state.interrupted, [])
 })

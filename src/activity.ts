@@ -2,7 +2,7 @@ export class Activity {
   private readonly pending = new Map<string, Set<(error?: unknown) => void>>()
   private readonly closed = new AbortController()
 
-  constructor(private readonly wait: (sessionID: string) => Promise<void>) {}
+  constructor(private readonly wait: (sessionID: string, signal: AbortSignal) => Promise<void>) {}
 
   async idle(sessionID: string, timeout = 25): Promise<boolean> {
     this.closed.signal.throwIfAborted()
@@ -16,7 +16,7 @@ export class Activity {
         if (this.pending.get(sessionID) === current) this.pending.delete(sessionID)
         for (const done of current) done(error)
       }
-      void Promise.resolve().then(() => this.wait(sessionID)).then(() => complete(), (error: unknown) => complete(error ?? new Error("Idle observation failed")))
+      void Promise.resolve().then(() => this.wait(sessionID, this.closed.signal)).then(() => complete(), (error: unknown) => complete(error ?? new Error("Idle observation failed")))
     }
     const current = observers
     return new Promise<boolean>((resolve, reject) => {

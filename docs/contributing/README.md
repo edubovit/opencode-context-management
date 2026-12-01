@@ -30,11 +30,13 @@ npm run check
 
 Use Node.js **22+** and retain optional dependencies. On Windows, `npm.cmd` avoids PowerShell shim restrictions. No build step is required: OpenCode loads the `src/` server and TUI entrypoints.
 
-The supported host range is **>=2.3.2 <3**, with OpenTUI **>=0.8.4 <0.9**. Older hosts are not supported or part of the acceptance matrix. Use [package.json](../../package.json) and [package-lock.json](../../package-lock.json) as the exact dependency inventory. Saved-data compatibility is separate: keep existing ledgers, fingerprints and pinned tokenizer rules readable. Server and TUI **plugin** versions must agree on their shared RPC contract.
+The supported host range is **>=2.4.3 <3**, with OpenTUI **>=0.9.9 <0.10**. Older hosts are not supported or part of the acceptance matrix. Use [package.json](../../package.json) and [package-lock.json](../../package-lock.json) as the exact dependency inventory. Saved-data compatibility is separate: keep existing ledgers, fingerprints and pinned tokenizer rules readable. Server and TUI **plugin** versions must agree on their shared RPC contract.
 
 Upgrade public OpenCode packages together. The host owns shared runtime dependencies; do not bypass runtime compatibility checks or use aliases to force mismatched packages to load. Preserve explicit dependency overrides unless a tested replacement removes their need. Do not use forced peer resolution or unrelated upgrades to silence warnings.
 
 Refresh direct pins and transitive lockfile entries, then audit both the lockfile and a clean install. Keep host-required exact runtime versions rather than forcing every transitive dependency to its newest major. The `gpt-tokenizer-legacy` alias is a persistence codec, not a host-runtime workaround: saved rules require its exact behavior. Do not upgrade or remove it while those records remain supported.
+
+The scoped `cross-spawn` override supplies a patched Windows process launcher for this checkout's `@opencode/util`. Verify the version resolved **from the utility package** after `npm ci`, not just the lockfile. An npm override in a plugin cannot patch a host executable.
 
 Renderer tests use the bundled platform-specific Bun through `script/test-tui.mjs`, not the Node backend. OpenTUI's Node-backend requirement can produce an install warning on supported Node versions; do not replace the renderer launcher with direct Node JSX execution. Dependency changes require coordinated live-service restart and terminal reconnect when deployed.
 
@@ -69,10 +71,13 @@ npm run test:subagents -- /absolute/path/to/opencode
 node --import tsx script/auto-range-smoke.ts /absolute/path/to/opencode
 node --import tsx script/subturn-smoke.ts /absolute/path/to/opencode
 npm run test:revert -- /absolute/path/to/opencode --tui
+node --import tsx script/takeback-smoke.ts /absolute/path/to/opencode
 node --import tsx script/fork-smoke.ts /absolute/path/to/opencode --tui
 node --import tsx script/continuation-smoke.ts /absolute/path/to/opencode
 node --import tsx script/observation-smoke.ts /absolute/path/to/opencode
 node --import tsx script/helper-idle-smoke.ts /absolute/path/to/opencode
+node --import tsx script/nested-tool-smoke.ts /absolute/path/to/opencode
+node --import tsx script/routed-model-smoke.ts /absolute/path/to/opencode
 ```
 
 | Suite | Coverage |
@@ -85,7 +90,10 @@ node --import tsx script/helper-idle-smoke.ts /absolute/path/to/opencode
 | `continuation-smoke.ts` | Two paused background children, pruning after primary idle, repeated automatic continuation, untouched new results, stale restoration refusal and restoration after restart. |
 | `observation-smoke.ts` | Read-only child/nested-child discovery, paused AUTO observation, real terminal navigation, disabled mutation controls, automatic refresh through compaction/running/idle, unchanged metadata/history and no observer model requests. |
 | `helper-idle-smoke.ts` | An actual idle hook admits unrelated synthetic input into owned summary/edit helpers; extraction rejects that combined execution, a fresh prompt succeeds, and parent state stays unchanged. |
+| `nested-tool-smoke.ts` | The same large result spills when directly requested by the model but stays intact when called by another tool. Check the artifact, native history and next provider request separately. |
+| `routed-model-smoke.ts` | Route from a larger catalog model to a smaller one: verify small-request dispatch, oversized-request hold/abort, and refusal without dispatch when the target's limits are unavailable. |
 | `revert-smoke.ts` | Stage/redo/commit, retained-prefix reconstruction, cold restart, file rollback and next-request context. `--tui` checks native prompt restoration and inspector behavior. |
+| `takeback-smoke.ts` | Stop before output in the real terminal, observe the file-preserving committed cutoff, edit the restored prompt and verify the immediate resend against the saved reduction. |
 | `fork-smoke.ts` | Full/partial/nested forks, independent restoration, source deletion, isolation and large-context round trips. `--small` omits the large-context case; `--tui` exercises native fork and inspector controls. |
 
 `script/host-fixture.ts` creates an owned foreground server and loopback fake provider with isolated HOME/config/data/cache/state/environment. It does not use real credentials, MCP servers or the shared service. Stop only owned processes.
@@ -208,9 +216,9 @@ Regress split → prune → merge → restore, repeated splits, continuation sum
 
 Ordinary fresh children receive an empty own ledger only after copied ownership is verified against ancestry. Keep unrelated metadata and remove inherited pause authority. Initialization is coalesced; pending writes drain on unload.
 
-Native forks have `fork.sessionID`, not ordinary-child `parentID`. Match copied native payloads in order at the recorded cutoff, ignoring only reassigned top-level message IDs. Reconstruct independent operations with mapped sources and new fingerprints; never write the source session. Complete reductions stay applied, crossing reductions open recursively, current summary revisions remain current, and undone audit operations need not be copied.
+Native forks have `fork.sessionID`, not ordinary-child `parentID`. Match copied native payloads in order at the recorded cutoff, accounting for reassigned message IDs. Native checkpoints can lose the parent's job and subagent lists; validate a changed `keepID` against the copied message it references. Do not ignore unrelated checkpoint fields or accept an unverifiable pointer. Reconstruct independent operations with mapped sources and new fingerprints; never write the source session. Complete reductions stay applied, crossing reductions open recursively, current summary revisions remain current, and undone audit operations need not be copied.
 
-Immutable `turnEnds` preserves copied leaf/checkpoint boundaries. Retained `subturnOrigins` identifies original native USER roots whose partition lineage survives reconstruction, including text-only continuations and clipped parts with no remaining tool cut. It grants no new boundaries and is immutable during ordinary maintenance. Initialization rechecks target policy/location/history before merging metadata. Nested uninitialized forks use the copied snapshot without initializing ancestors. Source history must match during initialization; afterward source removal is allowed. Missing or mismatched sources fail closed.
+Immutable `turnEnds` preserves copied leaf/checkpoint boundaries. Retained `subturnOrigins` identifies original native USER roots whose partition lineage survives reconstruction, including text-only continuations and clipped parts with no remaining tool cut. It grants no new boundaries and is immutable during ordinary maintenance. Initialization rechecks target policy/location/history before merging metadata. Nested uninitialized forks use the copied snapshot without initializing ancestors. Verify eager inheritance with a fresh native session read before opening the inspector, which can initialize lazily. A successful native fork response does not prove that a plugin hook succeeded. Once initialization succeeds, source removal is allowed; missing or mismatched sources needed for replay fail closed.
 
 ### Native revert
 
@@ -231,7 +239,7 @@ Reconstruction changes the ledger `epoch`, invalidates incompatible usage and ex
 - USER turns start at user messages; associated synthetic/skill/shell content belongs to the effective range. Control/system/idle records are not editable USER text. Label unfinished/user-only turns honestly.
 - Ranges are inclusive and disjoint; adjacent selections stay separate. Summaries and deleted ranges are indivisible until expanded.
 - Split/Merge are standalone **c** actions. Splitting opens a numeric requested-count input; it cannot combine with pruning, summaries, deletion or isolation.
-- Do not rewrite native transcript messages. Spilling is ingestion-time previewing, distinct from reversible request projection.
+- Do not rewrite native transcript messages. Spilling is ingestion-time previewing, distinct from reversible request projection. A tool's `execute.after` hook also sees results consumed by another tool or a script. Do not replace these intermediate values with previews; verify the result belongs to a model-requested call before spilling.
 - Reasoning pruning removes safe whole parts without matching prose. Preserve historical replay parts and fingerprints, but exclude host-omitted failed/interrupted reasoning from visible serialization, counts, helpers and effective exports. Permit a missing canonical assistant only when native content proves it contains no surviving nonempty text or tool; arbitrary missing sources still fail. Restoration uses current incoming pre-images and never resurrects omitted reasoning. Use ordinary pruning status.
 - Large-result pruning preserves inputs/attachments and Unicode boundaries, pins its rule/tokenizer, and skips duplicate/non-saving cuts. All-output pruning replaces terminal/error content and attachments. Whole-call deletion removes both calls and results and requires reasoning pruning.
 - Keep unselected/system context and provider call state unchanged. Never write plugin provenance into `providerMetadata`.
@@ -285,7 +293,7 @@ Persistent warnings use the host's inherited Effect logging context through a sm
 
 The local native adapter must carry the final synchronous authority guard through its own awaited session/context reads and invoke it immediately before native persistence. Check expected source/revision at that boundary too. A controller-only pre-call check is insufficient. This callback stays local; never serialize it into RPC input. Native persistence already admitted by the host cannot be rolled back by a later cancellation.
 - Refuse oversized synthetic-only context with no USER turn. Deliver queued inputs exactly once.
-- Idle observations are evidence, not an admission lock. Recheck before acquiring a pause. Only the in-memory owner can resume; saved notices cannot revive waits.
+- Idle observations are evidence, not an admission lock. A timeout leaves the shared session wait available for other observers. Plugin unload aborts the underlying wait without interrupting the observed session. Recheck before acquiring a pause. Only the in-memory owner can resume; saved notices cannot revive waits.
 - Release the original hook on Resume; never create a prompt/synthetic substitute. Stop/move/delete/reload/unload/event loss revoke authority. Late finalizers must not overwrite a newer owner.
 
 ### UI and input ownership

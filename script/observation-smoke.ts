@@ -44,7 +44,7 @@ try {
   const nested = await test.until(async () => (await test.client.session.list({ parentID: child })).data.find(item => item.agent === "fixture-worker"), "real nested child created")
   const reported = (from: number, owner: string, worker: string, text = "") => test.calls.slice(from).some(call => {
     const content = call.wire.messages.findLast(message => message.role === "user")?.content
-    return call.scope.sessionID === owner && typeof content === "string" && content.includes(`<subagent sessionID="${worker}" state="completed"`) && content.includes(text)
+    return call.scope.sessionID === owner && typeof content === "string" && content.startsWith(`<background-result kind="subagent" sessionID="${worker}" state="completed"`) && content.endsWith("</background-result>") && content.includes(text)
   })
   await test.until(() => reported(0, child, nested.id), "real nested child completed and reported")
   await test.until(() => reported(0, parent.id, child), "parent receives child completion")

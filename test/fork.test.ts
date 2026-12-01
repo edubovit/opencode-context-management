@@ -10,6 +10,11 @@ import { KEY } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 import { mockContext } from "./host-mock.ts"
+import { setupServer } from "../src/server.ts"
+import { Storage } from "../src/storage.ts"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
 
 function setup() {
   const mock = mockContext()
@@ -214,5 +219,116 @@ test("fork payload drift fails closed instead of rebasing onto unrelated history
   const before = hash(fork.info)
   await assert.rejects(f.adapter.host.session(fork.info.id), /fork|Fork/)
   assert.equal(hash(f.mock.sessions.get(fork.info.id)), before)
+  await f.adapter.close()
+})
+
+test("the native fork hook finishes initialization before the caller can remove the source", async t => {
+  const f = setup()
+  const directory = await mkdtemp(path.join(tmpdir(), "cm-fork-hook-"))
+  const close = await setupServer(f.mock.context, new Storage(directory, directory))
+  t.after(async () => { await close(); await f.adapter.close(); await rm(directory, { recursive: true, force: true }) })
+  f.save({ ...operation("brief", [f.blocks()[0]]), summary: "AT_FORK" })
+  const fork = f.fork("ses_hook")
+  await f.mock.hooks.get("fork")!({ sessionID: fork.info.id })
+  f.mock.sessions.delete(f.source.session.id)
+  assert.match(JSON.stringify(readPolicy(await f.adapter.host.session(fork.info.id)).operations), /AT_FORK/)
+})
+
+test("forked checkpoints may lose only the source's job and child lists", async () => {
+  const f = setup()
+  const checkpoint: Extract<SessionMessageInfo, { type: "compaction"; status: "completed" }> = {
+    id: "msg_checkpoint", type: "compaction" as const, status: "completed" as const, reason: "manual" as const,
+    time: { created: 0 }, summary: "NATIVE", metadata: { subagents: [{ id: "ses_old" }], background: ["job"], recent: "KEPT", custom: true },
+  }
+  f.source.native.unshift(checkpoint)
+  f.save({ ...operation("brief", [f.blocks()[1]]), summary: "SAVED" })
+  const cases: [string, NonNullable<SessionMessageInfo["metadata"]>, boolean][] = [
+    ["ses_stripped", { recent: "KEPT", custom: true }, true],
+    ["ses_original", checkpoint.metadata!, true],
+    ["ses_partial", { recent: "KEPT", custom: true, background: ["job"] }, false],
+    ["ses_changed_list", { recent: "KEPT", custom: true, background: ["other"] }, false],
+    ["ses_changed_recent", { recent: "DIFFERENT", custom: true }, false],
+    ["ses_missing_metadata", { recent: "KEPT" }, false],
+  ]
+  for (const [id, metadata, valid] of cases) {
+    const fork = f.fork(id)
+    fork.messages[0].metadata = structuredClone(metadata)
+    if (valid) {
+      const session = await f.adapter.host.session(id)
+      assert.match(JSON.stringify(readPolicy(session).operations), /SAVED/)
+    } else {
+      const before = hash(fork.info)
+      await assert.rejects(f.adapter.host.session(id), /Fork history/)
+      assert.equal(hash(fork.info), before)
+    }
+  }
+  checkpoint.metadata = { subagents: [], background: [] }
+  const stripped = f.fork("ses_no_metadata")
+  delete stripped.messages[0].metadata
+  assert.match(JSON.stringify(readPolicy(await f.adapter.host.session(stripped.info.id)).operations), /SAVED/)
+  await f.adapter.close()
+})
+
+test("only a verified empty inherited policy needs no checkpoint or topology remap", async t => {
+  const f = setup()
+  t.after(() => f.adapter.close())
+  f.source.native.unshift({ id: "msg_checkpoint", type: "compaction", status: "completed", reason: "manual",
+    summary: "Checkpoint", time: { created: 0 }, metadata: { keepID: "msg_before_window" } })
+  const empty = emptyPolicy(f.source.session.id)
+  for (const [label, policy] of Object.entries({
+    empty, foreign: { ...empty, sessionID: "ses_unrelated" }, malformed: { ...empty, revision: 1 },
+    turn: { ...empty, turnEnds: ["msg_u0"] }, subturn: { ...empty, subturnOrigins: ["msg_u0"] },
+    epoch: { ...empty, epoch: "old-cutoff" }, manifest: { ...empty, sources: [{ id: "msg_u0", hash: "x".repeat(64), user: true, created: 1 }] },
+  })) {
+    const fork = f.fork(`ses_${label}`)
+    fork.info.metadata = { [KEY]: policy }
+    fork.messages[0].metadata = { keepID: `msg_outside_${label}` }
+    if (label === "empty") assert.deepEqual(readPolicy(await f.adapter.host.session(fork.info.id)), emptyPolicy(fork.info.id))
+    else {
+      const before = hash(fork.info)
+      await assert.rejects(f.adapter.host.session(fork.info.id))
+      assert.equal(hash(fork.info), before)
+    }
+  }
+})
+
+test("a failed fork initialization logs without blocking the next hook and context still fails closed", async t => {
+  const f = setup()
+  const directory = await mkdtemp(path.join(tmpdir(), "cm-fork-hook-"))
+  const close = await setupServer(f.mock.context, new Storage(directory, directory))
+  t.after(async () => { await close(); await f.adapter.close(); await rm(directory, { recursive: true, force: true }) })
+  f.save({ ...operation("brief", [f.blocks()[0]]), summary: "SAVED" })
+  const fork = f.fork("ses_failed_hook")
+  fork.messages.shift()
+  const before = hash(fork.info)
+  const logged = t.mock.method(console, "error", () => {})
+  await f.mock.hooks.get("fork")!({ sessionID: fork.info.id })
+  assert.equal(logged.mock.callCount(), 1)
+  await assert.rejects(f.mock.hooks.get("context")!({ sessionID: fork.info.id }), /Fork history differs/)
+  assert.equal(hash(fork.info), before)
+})
+
+test("a checkpoint keepID changes only with a verified copy of the referenced record", async () => {
+  const f = setup()
+  const checkpoint = {
+    id: "msg_failed_checkpoint", type: "compaction" as const, status: "failed" as const,
+    reason: "manual" as const, error: { type: "aborted" as const, message: "Interrupted" },
+    time: { created: 50 }, metadata: { keepID: "msg_u0", background: ["job"] },
+  }
+  f.source.native.push(checkpoint)
+  f.save({ ...operation("brief", [f.blocks()[0]]), summary: "SAVED" })
+  for (const kind of ["mapped", "arbitrary", "unavailable"] as const) {
+    if (kind === "unavailable") checkpoint.metadata.keepID = "msg_outside_window"
+    const fork = f.fork(`ses_${kind}`)
+    fork.messages.at(-1)!.metadata = { keepID: fork.ids.get(kind === "arbitrary" ? "msg_u1" : "msg_u0")! }
+    if (kind === "mapped") {
+      const session = await f.adapter.host.session(fork.info.id)
+      assert.match(JSON.stringify(readPolicy(session).operations), /SAVED/)
+    } else {
+      const before = hash(fork.info)
+      await assert.rejects(f.adapter.host.session(fork.info.id), /Fork history/)
+      assert.equal(hash(fork.info), before)
+    }
+  }
   await f.adapter.close()
 })

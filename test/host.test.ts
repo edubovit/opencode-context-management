@@ -103,6 +103,7 @@ test("V2 helpers reject provider failures and output truncation rather than appl
   assert.equal(mock.state.created[0].agent, EDIT_AGENT)
   mock.state.failure = true
   await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Synthetic", "edit"), /rate-limit: Slow down/)
+  mock.messages.get(id)!.push({ id: "msg_idle", type: "idle", outcome: "failed", time: { created: 4 } })
   mock.state.failure = false; mock.state.finish = "length"
   await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Synthetic", "edit"), /output limit/)
   await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Synthetic", "summary"), /not owned/)
@@ -125,10 +126,11 @@ for (const purpose of ["summary", "edit"] as const) for (const lengths of [1, 2]
       history.splice(history.length - 1, 0, ...Array.from({ length: lengths }, (_, index) => ({
         ...structuredClone(reply), id: `msg_chunk${index}`, finish: "length" as const,
         content: [{ type: "text" as const, text: "Beginning split inside a value" }],
-      })))
+      })), { id: "msg_continue", type: "synthetic", text: "Continue after the output limit", time: { created: 2 } })
       return admitted
     }
     await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "First", purpose), /output limit/)
+    mock.messages.get(id)!.push({ id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 4 } })
     mock.context.session.prompt = prompt
     assert.equal(await adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Fresh complete revision", purpose), "Answer only")
     await adapter.close()
@@ -183,12 +185,24 @@ for (const purpose of ["summary", "edit"] as const) test(`${purpose} refuses syn
     assert.equal(reply.type, "assistant")
     if (reply.type !== "assistant") throw new Error("Missing test reply")
     history.push({ id: "msg_injected", type: "synthetic", text: "Unrelated follow-up", time: { created: 100 } },
-      { ...structuredClone(reply), id: "msg_unrelated", content: [{ type: "text", text: "Not the requested replacement" }] })
+      { ...structuredClone(reply), id: "msg_unrelated", content: [{ type: "text", text: "Not the requested replacement" }] },
+      { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 101 } })
   }
   await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Summarize only this input", purpose), /another input/)
   mock.context.session.wait = wait
   assert.equal(await adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Fresh input", purpose), "Answer only")
   await adapter.close()
+})
+
+for (const type of ["user", "synthetic"] as const) test(`helper rejects ${type} promoted before its own input in the same run`, async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const id = await adapter.host.createJob("edit", "ses_native")
+  mock.context.session.wait = async () => {
+    mock.messages.get(id)!.unshift({ id: "msg_other", type, text: "Unrelated steer", time: { created: 0 } })
+  }
+  await assert.rejects(adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Requested edit", "edit"), /another input/)
 })
 
 test("V2 host rejects moved sessions and exposes normalized model variants", async () => {

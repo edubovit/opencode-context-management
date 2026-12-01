@@ -26,6 +26,10 @@ export function strategy(session: Pick<Session, "metadata" | "parentID">): Strat
   return session.parentID && selected === "MANUAL" ? "AUTO_PER_TURN" : selected
 }
 
+export function unavailableLimits(choice: ModelChoice) {
+  return `Cannot verify input limits for effective model ${choice.providerID}/${choice.modelID}: it is not in OpenCode's available model list. Select a visible model directly or configure the router to use a visible target.`
+}
+
 export function inputBudget(model: Pick<Model, "limit">, headroom: number) {
   const derived = !(model.limit.input && model.limit.input > 0)
   const configured = derived ? model.limit.context - model.limit.output : model.limit.input!

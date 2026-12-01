@@ -437,11 +437,19 @@ test("only live owned manual helpers bypass the hook budget, regardless of paren
   }
 })
 
+function runningCall(mock: ReturnType<typeof mockContext>) {
+  const ids = { sessionID: "ses_native", messageID: "msg_tools", id: "call_outer" }
+  mock.messages.set(ids.sessionID, [{ type: "assistant", id: ids.messageID, model: { id: "model", providerID: "fixture" }, agent: "build", time: { created: 1 },
+    content: [{ type: "tool", id: ids.id, name: "execute", time: { created: 1, ran: 2 }, state: { status: "running", input: {}, metadata: {} } }] }])
+  return ids
+}
+
 test("V2 fresh spilling preserves structured output and attachments and owns the truncation marker", async (t) => {
   const mock = await setup(t)
+  const ids = runningCall(mock)
   const output = { keep: "structured" }
   const file = { type: "file", uri: "data:image/png;base64,AA==", mime: "image/png" }
-  const event = { status: "completed", result: { output, content: [{ type: "text", text: "HEAD\n" + "large line\n".repeat(4000) + "TAIL" }, file], metadata: { keep: true } as Record<string, unknown> } }
+  const event = { ...ids, status: "completed", result: { output, content: [{ type: "text", text: "HEAD\n" + "large line\n".repeat(4000) + "TAIL" }, file], metadata: { keep: true } as Record<string, unknown> } }
   await mock.hooks.get("execute.after")!(event)
   assert.equal(event.result.output, output)
   assert.deepEqual(event.result.content[1], file)
@@ -449,29 +457,160 @@ test("V2 fresh spilling preserves structured output and attachments and owns the
   assert.match(event.result.content[0].text, /HEAD[\s\S]*middle omitted[\s\S]*TAIL/)
   assert.equal(event.result.metadata.truncated, true)
   assert.equal(event.result.metadata.keep, true)
-  const short = { status: "completed", result: { content: "small", metadata: {} as Record<string, unknown> } }
-  await mock.hooks.get("execute.after")!(short)
-  assert.equal(short.result.metadata.truncated, false)
+})
+
+test("verified direct text below the configured spill limit stays complete even above the native default", async t => {
+  const mock = await setup(t, mock => Object.assign(mock.context, { options: { spill: { maxBytes: 100000 } } }))
+  const ids = runningCall(mock)
+  const spill = t.mock.method(mock.store, "spill")
+  for (const content of ["short", "x".repeat(60000)]) {
+    const result = { content, metadata: { keep: true } }
+    for (const id of [ids.id, "call_inner"]) {
+      const event = { ...ids, id, status: "completed", result }
+      await mock.hooks.get("execute.after")!(event)
+      if (id === ids.id) assert.deepEqual(event.result, { content, metadata: { keep: true, truncated: false } })
+      else assert.equal(event.result, result)
+    }
+  }
+  assert.equal(spill.mock.callCount(), 0)
+})
+
+test("Code Mode and nested tool.call intermediates are never replaced with spill previews", async t => {
+  const mock = await setup(t)
+  const ids = runningCall(mock)
+  const spill = t.mock.method(mock.store, "spill")
+  for (const codemode of [true, false]) {
+    for (const output of [undefined, { raw: "typed intermediate" }]) {
+      const result = { output, content: "intermediate\n".repeat(4000), metadata: { keep: true } }
+      const event = { ...ids, id: "call_inner", tool: "fixture", codemode, status: "completed", result }
+      await mock.hooks.get("execute.after")!(event)
+      assert.equal(event.result, result)
+    }
+  }
+  assert.equal(spill.mock.callCount(), 0)
+})
+
+test("unavailable native tool identity leaves the full result to the caller or host", async t => {
+  const mock = await setup(t)
+  const ids = runningCall(mock)
+  const result = { content: "full output\n".repeat(4000) }
+  mock.context.session.context = async () => { throw new Error("Session no longer available") }
+  const event = { ...ids, status: "completed", result }
+  await mock.hooks.get("execute.after")!(event)
+  assert.equal(event.result, result)
 })
 
 test("tool spilling does not re-label a native preview as full output or bypass later output normalization", async t => {
   const mock = await setup(t)
+  const ids = runningCall(mock)
   const spill = t.mock.method(mock.store, "spill")
   const text = "partial output\n".repeat(4000)
   const result = { content: text, output: { output: text, outputPath: "original.log" }, metadata: { truncated: true, exit: 0 } }
-  const native = { status: "completed", result }
+  const native = { ...ids, status: "completed", result }
   await mock.hooks.get("execute.after")!(native)
   assert.equal(native.result, result)
   assert.equal(spill.mock.callCount(), 0)
   for (const content of [undefined, []]) {
     const result = { output: { data: text }, content }
-    const fallback = { status: "completed", result }
+    const fallback = { ...ids, status: "completed", result }
     await mock.hooks.get("execute.after")!(fallback)
     assert.equal(fallback.result, result, "the host may still convert structured output to text after this hook")
   }
-  const failure = { status: "error", error: { message: text, metadata: { interrupted: true, shellID: "sh_test" } } }
+  for (const output of [text, { data: text }]) {
+    const result = { output, content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }] }
+    const fallback = { ...ids, status: "completed", result }
+    await mock.hooks.get("execute.after")!(fallback)
+    assert.equal(fallback.result, result, "content equal to the host's normalized output has no proof of explicit text")
+  }
+  const failure = { ...ids, status: "error", error: { message: text, metadata: { interrupted: true, shellID: "sh_test" } } }
   const before = structuredClone(failure)
   await mock.hooks.get("execute.after")!(failure)
   assert.deepEqual(failure, before)
   assert.equal(spill.mock.callCount(), 0)
+})
+
+test("speed selections use the effective catalog ref and tier, not the base API ID or speed label", async t => {
+  const mock = await setup(t)
+  const session = mock.sessions.get("ses_native")!
+  const list = mock.context.model.list
+  let faster = true
+  let serviceTier = "priority"
+  let supportsSystemUpdates = true
+  mock.context.model.list = async () => {
+    const result = await list()
+    const base = { ...result.data[0], canonical: "openai", modelID: "gpt-5.5" }
+    return { ...result, data: [base, { ...base, id: "model-fast", settings: { serviceTier }, compatibility: { supportsSystemUpdates }, experimental: { speed: { base: base.id, id: "fast", faster } } }] }
+  }
+  let valid!: () => Promise<boolean>
+  t.mock.method(Autocompaction.prototype, "beforeRequest", async (...[, input]: Parameters<Autocompaction["beforeRequest"]>) => { valid = input!.valid! })
+  const data = nativeFixture()
+  const report = data.native.findLast(message => message.type === "assistant")!
+  report.tokens = { input: 500, output: 20, reasoning: 30, cache: { read: 100, write: 70 } }
+  mock.messages.set(session.id, data.native)
+  const standard = { providerID: "fixture", id: "model" }
+  const fast = { ...standard, id: "model-fast" }
+  const run = async (model: typeof fast) => {
+    await mock.hooks.get("context")!({ sessionID: session.id, agent: "build", model, messages: [...data.canonical], system: [], tools: {}, options: {} })
+    return (await mock.store.budget(session.id))!
+  }
+  const previous = await run(standard)
+  assert.equal(previous.anchor?.reportID, report.id)
+  session.model = fast
+  assert.equal(await valid(), false, "Switching speed while held cannot resume the standard request")
+  const switched = await run(fast)
+  assert.notEqual(switched.scope, previous.scope)
+  assert.equal(switched.anchor, undefined)
+  faster = false
+  assert.equal(await valid(), true, "Display metadata does not change how the provider receives the request")
+  serviceTier = "flex"
+  assert.equal(await valid(), false)
+  const flex = await run(fast)
+  assert.notEqual(flex.scope, switched.scope)
+  supportsSystemUpdates = false
+  assert.equal(await valid(), false)
+  const final = await run(fast)
+  assert.notEqual(final.scope, flex.scope)
+  const fresh = { ...report, id: "msg_fast", model: fast, content: [{ type: "text" as const, text: "Fast response" }] }
+  data.native.push(fresh)
+  data.canonical.push(Message.make({ id: fresh.id, role: "assistant", content: "Fast response" }))
+  assert.equal((await run(fast)).anchor?.matched, true)
+  const capture = await mock.store.capture(session.id)
+  assert.equal(capture?.model?.modelID, fast.id)
+  assert.deepEqual(capture?.budget?.reported, { messageID: fresh.id, input: 670, output: 50 })
+  assert.doesNotMatch(JSON.stringify([final, capture]), /serviceTier|supportsSystemUpdates|priority/)
+})
+
+test("a held resolved request compares session selection to its original selection, not to the routed model", async t => {
+  const mock = await setup(t)
+  const session = mock.sessions.get("ses_native")!
+  session.model = { providerID: "fixture", id: "auto" }
+  let valid!: () => Promise<boolean>
+  t.mock.method(Autocompaction.prototype, "beforeRequest", async (...[, input]: Parameters<Autocompaction["beforeRequest"]>) => { valid = input!.valid! })
+  await mock.hooks.get("context")!({ sessionID: session.id, agent: "build", model: { providerID: "fixture", id: "model" }, messages: [], system: [], tools: {}, options: {} })
+  assert.equal(await valid(), true)
+  session.model.variant = "default"
+  assert.equal(await valid(), true)
+  session.model.variant = "high"
+  assert.equal(await valid(), false)
+})
+
+test("chronological effort changes cannot reuse a request calibrated with different top-level reasoning effort", async t => {
+  const mock = await setup(t)
+  const data = nativeFixture()
+  const report = data.native.findLast(message => message.type === "assistant")!
+  report.model.variant = "high"
+  report.tokens = { input: 800, output: 10, reasoning: 90, cache: { read: 200, write: 0 } }
+  mock.messages.set(data.session.id, data.native)
+  const run = async (previous: "low" | "medium") => {
+    const messages = [Message.effort({ previous, effort: "high" }), ...data.canonical]
+    const event = { sessionID: data.session.id, agent: "build", model: report.model, messages, options: { reasoningEffort: "high" }, system: [], tools: {} }
+    await mock.hooks.get("context")!(event)
+    assert.deepEqual(event.messages, messages)
+    return (await mock.store.budget(data.session.id))!
+  }
+  const before = await run("low")
+  assert.equal(before.anchor?.reportID, report.id)
+  const after = await run("medium")
+  assert.notEqual(before.scope, after.scope)
+  assert.equal(after.anchor, undefined)
 })

@@ -6,7 +6,7 @@ This is a source-based OpenCode V2 plugin, not a published npm package. Summariz
 
 ## Install
 
-Requires OpenCode **>=2.3.2 <3**, Node.js **22+**, and npm. Upgrade OpenCode before updating the plugin. Existing saved plugin data remains supported.
+Requires OpenCode **>=2.4.3 <3**, Node.js **22+**, and npm. Upgrade OpenCode before updating the plugin. Existing saved plugin data remains supported.
 
 1. In the repository, install dependencies:
 
@@ -189,9 +189,11 @@ The guard uses compatible provider-reported usage plus estimated changes since t
 - **provider-unpaired:** conservative reconstruction without a captured request sample.
 - **local-fallback:** no compatible report; local estimates use the configured multiplier.
 
-Host upgrades and changes to the model, variant, agent, tokenizer, provider route or model capabilities invalidate incompatible measurements. A stale pause cannot authorize Resume. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
+Host upgrades and changes to the model, variant, agent, tokenizer, provider route or model capabilities invalidate incompatible measurements. Changing the session’s model speed or effort while a request is held does not let Resume send the old request under the new selection. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
 
 These are forecasts, not exact provider counts. Images/PDFs use rough allowances; typed tool files are not counted as base64 prose. Genuine text/JSON/error payloads remain text-counted. Keep headroom: unknown overhead can prevent Resume even after substantial cleanup.
+
+If another plugin routes a request to a different model, the guard needs the **target model’s** input limit. Make that target available in the OpenCode model catalog. If it is hidden and its limits cannot be verified, Context Manager refuses the guarded request rather than using the visible router’s capacity.
 
 ## Options
 
@@ -256,7 +258,7 @@ An observed provider/local ratio can exceed the configured multiplier. Setting i
 
 ### New tool-output previews: `spill`
 
-When a new successful tool result exceeds either limit, the plugin saves its full captured text to a server-local file and returns a bounded preview with that path. Non-text attachments remain intact.
+When the text of a successful model-requested tool result exceeds either limit, the plugin saves the captured text to a server-local file and returns a bounded preview with that path. Non-text attachments remain intact. Intermediate values returned to another tool or Code Mode script are not conversation output; their callers receive the original result.
 
 | Parameter | Default | Meaning and constraint |
 | --- | --- | --- |
@@ -302,7 +304,7 @@ Use OpenCode's **/fork**. Fully copied summaries, pruning and deleted ranges sta
 
 Forking at a user message copies history **before** it and puts that prompt in the input box. A summary/deleted range crossing the cutoff opens to its retained earlier content; complete inner layers remain. For example, forking at turn 19 from summaries 1–10 and 11–20 keeps summary 1–10 and turns 11–18, with turn 19 as a draft.
 
-Initialization verifies the source and copied history without writing the source ledger. Source history must remain available and matching during initialization. Afterward the fork survives restart or source-session deletion. Missing boundaries or mismatched payloads are refused, not guessed. If opening a crossing summary enlarges context, normal budget protection applies.
+Initialization verifies the source and copied history without writing the source ledger. Afterward the fork survives restart or source-session deletion. OpenCode does not transfer ownership of background jobs to the fork. If a native checkpoint refers to history outside the available window, the plugin can refuse inheritance rather than guess which content was copied. If opening a crossing summary enlarges context, normal budget protection applies.
 
 ## Reverting a session
 
@@ -316,7 +318,9 @@ After:   turns 1–7, with turn 8 in the input box
 
 Crossing summaries/deletions open to retained content. Complete earlier reductions remain applied and reversible, including in initialized forks and across plugin-created last-resort boundaries. No summarizer runs.
 
-Before submission, **/redo** restores the original view. The inspector can display the staged prefix, but editing is blocked while native undo is staged. Submitting the edited prompt commits the cutoff; the plugin reconciles the retained ledger before the next model request. **/redo cannot undo a committed cutoff.** OpenCode owns [file rollback](https://opencode.ai/v2/docs/snapshots); those file changes can remain committed even if a later provider request fails.
+Before submission, **/redo** restores the original view. The inspector can display the staged prefix, but editing is blocked while native undo is staged. Submitting the edited prompt commits the cutoff; the plugin reconciles the retained ledger before the next model request. **/redo cannot undo a committed cutoff.** OpenCode owns [file rollback](https://opencode.ai/docs/snapshots); those file changes can remain committed even if a later provider request fails.
+
+Stopping a response before it produces an answer or runs a tool can return the last prompt to an empty composer. Unlike `/undo`, this commits the cutoff immediately without rolling back files. You can edit and resend the prompt; earlier reductions remain applied.
 
 Open the inspector on intact history before reverting so source provenance is available. The plugin cannot repair already-truncated history lacking that provenance. Changed retained content, interior holes and unfamiliar checkpoint windows are refused. Do not clear metadata or disable the plugin as a repair. Revert/restoration never bypass budget checks.
 
