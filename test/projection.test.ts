@@ -56,6 +56,7 @@ test("all-output projection pairs ID-less results and preserves calls, text meta
   assert.equal(result.type, "tool-result")
   assert.deepEqual(result.result, { type: "text", value: "[Tool output pruned]" })
   assert.equal(result.providerMetadata, undefined)
+  assert.equal(result.native, undefined)
   assert.doesNotMatch(JSON.stringify(output), /long output|image\/png/)
 })
 
@@ -74,7 +75,7 @@ test("large pruning preserves attachments and provider result metadata and respe
   const result = output[3].content[0]
   assert.equal(result.type, "tool-result")
   assert.equal(result.result.type, "content")
-  assert.deepEqual(result.providerMetadata, { fixture: { resultProof: "result-proof" } })
+  assert.deepEqual(result.native, { fixture: { resultProof: "result-proof" } })
   assert.match(JSON.stringify(result.result.value[0]), /HEAD[\s\S]*middle omitted[\s\S]*TAIL/)
   assert.deepEqual(result.result.value[1], { type: "file", mime: "image/png", uri: "data:image/png;base64,AA==", name: "image.png" })
   request[3] = Message.tool({ id: "call_fixture", name: "fixture", result: { type: "text", value: "already redacted" } })
@@ -154,6 +155,36 @@ test("interrupted reasoning without a message error is not mistaken for removabl
   request[2] = Message.make({ ...request[2], content: [{ type: "text", text: reasoning.text }, ...request[2].content.slice(1)] })
   for (const mode of ["prune-reason", "tool-delete"] as const) assert.ok(JSON.stringify(apply(mode)).includes("REASON"))
   assert.ok(JSON.stringify(apply("tool-prune-all")).includes("REASON"))
+})
+
+test("hook and constructor metadata are guarded, removed on all-output pruning and restored from the current input", () => {
+  const { session, native, canonical } = nativeFixture()
+  const raw = transcriptView(session, native)
+  const empty = emptyPolicy(session.id)
+  const first = project(activeMessages(raw), empty)[0]
+  const all = append(empty, operation("tool-prune-all", [first]))
+  const large = append(empty, operation("tool-prune", [first], pruneRule({ threshold: 200, head: 15, tail: 15 })))
+  const expanded = append(all, operation("expand", [project(activeMessages(raw), all)[0]]))
+  const index = canonical.findIndex(message => message.role === "tool")
+  const wrapper = canonical[index]
+  assert.equal(wrapper.role, "tool")
+  const proof = { fixture: { id: "CURRENT_RESULT" } }
+  for (const metadata of [{ providerMetadata: proof }, { native: proof }, { native: proof, providerMetadata: proof }]) {
+    const result = { ...wrapper.content[0], ...metadata }
+    const input = canonical.with(index, { ...wrapper, content: [result] })
+    const before = structuredClone(input)
+    const cut = projectRequest(native, raw, input, large)[index].content[0]
+    assert.equal(cut.type, "tool-result")
+    assert.match(JSON.stringify(cut.result), /middle omitted/)
+    for (const key of Object.keys(metadata)) assert.deepEqual(Reflect.get(cut, key), proof)
+    assert.doesNotMatch(JSON.stringify(projectRequest(native, raw, input, all)), /CURRENT_RESULT/)
+    assert.deepEqual(projectRequest(native, raw, input, expanded), input)
+    assert.deepEqual(structuredClone(input), before)
+    const hosted = input.with(index, { ...wrapper, content: [{ ...result, providerExecuted: true }] })
+    assert.throws(() => projectRequest(native, raw, hosted, all), /Opaque provider-executed/)
+    const opaque = input.map(message => message.role === "assistant" ? { ...message, ...metadata } : message)
+    assert.throws(() => projectRequest(native, raw, opaque, all), /Opaque message-level/)
+  }
 })
 
 test("role-safe pruning preserves read-only hook message metadata without adding it to result parts", () => {

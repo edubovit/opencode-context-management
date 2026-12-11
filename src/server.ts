@@ -7,7 +7,7 @@ import { Controller } from "./controller.ts"
 import { Storage, type RuntimeCapture } from "./storage.ts"
 import { spills, spillPreview } from "./text.ts"
 import { SUMMARIZER_SYSTEM, SUMMARY_EDIT_SYSTEM } from "./summarize.ts"
-import { Autocompaction } from "./autocompaction.ts"
+import { Autocompaction, type RequestOwner } from "./autocompaction.ts"
 import { ContextManager, errorMessage } from "./rpc.ts"
 import { pluginHost, type PluginContext } from "./host.ts"
 import { modelView, sessionView, transcriptView } from "./normalize.ts"
@@ -27,13 +27,12 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     await rpc.events.emit("warning", warning)
   })
   let closed = false
-  const budgetWrites = new Set<Promise<unknown>>()
+  const requestWrites = new Map<string, Promise<string>>()
+  const cleanups = new Set<Promise<unknown>>()
   const progress = new Map<string, { owner: string; tokenizer: TokenBasis; parts: ProgressParts }>()
-  const saveBudget = async (id: string, state: Parameters<Storage["saveBudget"]>[1]) => {
-    if (closed) throw new Error("Context manager unloaded before budget accounting completed")
-    const write = store.saveBudget(id, state)
-    budgetWrites.add(write)
-    try { await write } finally { budgetWrites.delete(write) }
+  const persist = async (id: string, write: Promise<string>) => {
+    requestWrites.set(id, write)
+    try { await write } finally { requestWrites.delete(id) }
   }
   const stop = new AbortController()
   const requireSession = async (sessionID: string) => {
@@ -43,7 +42,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     return value
   }
   const eligible = async (sessionID: string) => {
-    await requireSession(sessionID)
+    if ((await requireSession(sessionID)).revert) throw new Error("Finish native undo/unrevert before context maintenance")
     const state = await auto.state(sessionID)
     return state.pause ? state.pause.phase === "manual" : host.idle(sessionID)
   }
@@ -151,8 +150,10 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       delete agent.steps
     })
   })
-  const context = async (event: import("@opencode/plugin/promise/session").SessionContext, gate: boolean) => {
+  const context = async (event: import("@opencode/plugin/promise/session").SessionContext, owner?: RequestOwner) => {
     const current = await requireSession(event.sessionID)
+    owner?.check()
+    if (owner) owner.busySince = current.time.busy
     if (current.revert) throw new Error("Finish native undo/unrevert before generating context")
     const currentPolicy = readPolicy(sessionView(current))
     const helper = [AGENT, EDIT_AGENT].includes(event.agent) && current.metadata?.context_manager_job === true
@@ -168,7 +169,8 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     const native = await ctx.session.context({ sessionID: event.sessionID })
     const raw = transcriptView(current, native, event.model)
     const incoming = [...event.messages]
-    if (!gate || (helper && adapter.manualJob(event.sessionID))) {
+    owner?.check()
+    if (!owner || (helper && adapter.manualJob(event.sessionID))) {
       event.messages = projectRequest(native, raw, incoming, currentPolicy, event.model)
       return
     }
@@ -184,7 +186,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     const definition = (value: { canonical?: string; package?: string; settings?: unknown; headers?: unknown; body?: unknown; compatibility?: unknown } | undefined) => value && ({ canonical: value.canonical, package: value.package, settings: value.settings, headers: value.headers, body: value.body, compatibility: value.compatibility })
     const requestScope = (selected: typeof model, configured: typeof provider) => budgetScope({ model: event.model, agent: event.agent }, basis, {
       hostVersion: ctx.app.version, historyEpoch: currentPolicy.epoch, toolUpdates, effortUpdates: effortUpdates.length ? effortUpdates : undefined,
-      provider: { ...definition(configured), integrationID: configured.integrationID },
+      provider: { ...definition(configured), integrationID: configured.integrationID, identity: configured.experimental?.identity },
       model: { ...definition(selected), modelID: selected?.modelID, capabilities: selected?.capabilities, variant: selected?.variants.find((variant) => variant.id !== "default" && variant.id === event.model.variant) },
       overrides: Object.fromEntries(Object.entries(event.options).filter(([key]) => key !== "maxTokens")),
     })
@@ -198,7 +200,11 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       const configured = (await ctx.provider.get({ providerID: event.model.providerID })).data
       return requestScope(selected, configured) === scope && hash(selected?.limit) === hash(model?.limit)
     }
+    // A stopped hook may already have admitted a write. Let it settle before reading the next baseline.
+    const pending = requestWrites.get(event.sessionID)
+    if (pending) await pending.catch(() => {})
     const previous = await store.budget(event.sessionID) ?? (current.fork || currentPolicy.epoch ? { version: 2 as const, scope, excludedReports: native.filter((message) => message.type === "assistant").map((message) => message.id) } : undefined)
+    owner.check()
     let projected: { key: string; messages: ReturnType<typeof projectRequest>; units?: ReturnType<typeof budgetUnits>; history?: string } | undefined
     const request = (policy: ReturnType<typeof readPolicy>) => {
       const key = hash(policy)
@@ -217,7 +223,8 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       const projected = request(historical)
       return { messages: projected.messages, policy: projected.key }
     })
-    if (model) await saveBudget(event.sessionID, state)
+    if (model) await persist(event.sessionID, store.saveBudget(event.sessionID, state))
+    owner.check()
     const units = (policy: ReturnType<typeof readPolicy>) => {
       const current = request(policy)
       return current.units ??= budgetUnits(current.messages, event.system, event.tools, basis)
@@ -244,23 +251,32 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
         throw new Error(message)
       }
     } else {
-      if (model) await store.saveCapture(capture)
-      await auto.beforeRequest(raw, { model: choice, effectiveModel: effectiveModel ?? null, protectedIDs: [...protectedMessages(native)], estimate, valid })
+      if (model) await persist(event.sessionID, store.saveCapture(capture))
+      owner.check()
+      await auto.beforeRequest(raw, { model: choice, effectiveModel: effectiveModel ?? null, protectedIDs: [...protectedMessages(native)], estimate, valid }, owner)
     }
-    const policy = readPolicy(sessionView(await requireSession(event.sessionID)))
+    const latest = await requireSession(event.sessionID)
+    owner.check()
+    if (latest.revert) throw new Error("Finish native undo/unrevert before generating context")
+    const policy = readPolicy(sessionView(latest))
     event.messages = request(policy).messages
     capture.historyHash = effectiveHash(policy)
     capture.time = Date.now()
     capture.budget = estimate(policy)
-    await saveBudget(event.sessionID, recordRequest(state, native, units(policy), hash(policy)))
-    if (!helper) await store.saveCapture(capture)
+    await persist(event.sessionID, store.saveBudget(event.sessionID, recordRequest(state, native, units(policy), hash(policy))))
+    owner.check()
+    if (!helper) await persist(event.sessionID, store.saveCapture(capture))
+    owner.check()
   }
-  await ctx.session.hook("context", (event) => context(event, true))
+  await ctx.session.hook("context", async event => {
+    const owner = auto.beginRequest(event.sessionID)
+    try { await context(event, owner) } finally { owner.release() }
+  })
   await ctx.session.hook("fork", async ({ sessionID }) => {
     try { await adapter.nativeSession(sessionID) }
     catch (error) { if (!closed) console.error("Context manager fork initialization:", errorMessage(error)) }
   })
-  await ctx.session.hook("generate", (event) => context(event, false))
+  await ctx.session.hook("generate", event => context(event))
   await ctx.session.hook("compaction", () => { throw new Error("Context manager owns compaction. Set compaction.auto to false and use /context-manager, not native /compact.") })
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.status !== "completed" || event.result.metadata?.truncated === true) return
@@ -295,12 +311,15 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
       }
       if (event.type === "session.viewed" && event.location?.directory === ctx.location.directory)
         void adapter.nativeSession(event.data.sessionID).catch((error: unknown) => { if (!closed) console.error("Context manager revert reconciliation:", errorMessage(error)) })
-      if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed" || event.type === "session.execution.succeeded") auto.cancel(event.data.sessionID)
-      if (event.type === "session.moved") { auto.cancel(event.data.sessionID); await adapter.moved(event.data.sessionID).catch((error: unknown) => console.error("Context manager moved-session helper cleanup:", errorMessage(error))) }
-      if (event.type === "session.deleted") {
-        auto.cancel(event.data.sessionID)
-        await adapter.deleted(event.data.sessionID).catch((error: unknown) => console.error("Context manager deleted-session helper cleanup:", errorMessage(error)))
-        for (const [id, live] of progress) if (id === event.data.sessionID || live.owner === event.data.sessionID) progress.delete(id)
+      if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed" || event.type === "session.execution.succeeded")
+        auto.cancel(event.data.sessionID, event.created)
+      if (event.type === "session.moved" || event.type === "session.deleted") {
+        const { sessionID } = event.data
+        auto.cancel(sessionID)
+        const cleanup = event.type === "session.moved" ? adapter.moved(sessionID) : adapter.deleted(sessionID)
+        cleanups.add(cleanup)
+        void cleanup.catch(error => console.error("Context manager helper cleanup:", errorMessage(error))).finally(() => cleanups.delete(cleanup))
+        for (const [id, live] of progress) if (id === sessionID || live.owner === sessionID) progress.delete(id)
       }
     }
   })().catch((error: unknown) => { if (!stop.signal.aborted) { closed = true; auto.close(); console.error("Context manager event stream stopped; reload required:", errorMessage(error)) } })
@@ -309,7 +328,7 @@ export async function setupServer(ctx: PluginContext, store = new Storage(ctx.lo
     auto.close()
     stop.abort()
     await listening
-    await Promise.allSettled([...budgetWrites])
+    await Promise.allSettled([...requestWrites.values(), ...cleanups])
     await adapter.close()
     progress.clear()
   }

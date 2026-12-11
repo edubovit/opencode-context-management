@@ -23,7 +23,7 @@ test("tokenizer settings reject unknown encodings", () => {
 })
 
 test("new operations use the installed tokenizer while saved Unicode pruning retains its original codec", () => {
-  assert.equal(TOKENIZER_ID, "gpt-tokenizer@4.1.0")
+  assert.equal(TOKENIZER_ID, "gpt-tokenizer@4.1.2")
   const text = "alpha\u0085beta\uFEFFgamma 😀\n".repeat(100)
   for (const encoding of ["o200k_base", "cl100k_base"] as const) {
     const rule = { unit: "tokens" as const, library: "gpt-tokenizer@4.0.0" as const, encoding, threshold: 100, head: 12, tail: 12 }
@@ -34,12 +34,14 @@ test("new operations use the installed tokenizer while saved Unicode pruning ret
   }
 })
 
-for (const encoding of ["o200k_base", "cl100k_base"] as const) test(`${encoding}: mixed tokenizer layers replay and restore exact canonical content`, () => {
-  const legacy = { ...FALLBACK_BASIS, encoding, library: "gpt-tokenizer@4.0.0" as const }
+for (const encoding of ["o200k_base", "cl100k_base"] as const)
+for (const [library, originalTokens] of [["gpt-tokenizer@4.0.0", 1650], ["gpt-tokenizer@4.1.0", 1350]] as const)
+test(`${encoding}: ${library} and current layers replay and restore exact canonical content`, () => {
+  const legacy = { ...FALLBACK_BASIS, encoding, library }
   const current = { ...FALLBACK_BASIS, encoding }
   const text = "HEAD ".repeat(50) + "x\uFEFFword\n".repeat(300) + " TAIL".repeat(50)
   for (let i = 0; i < 2; i++) {
-    assert.equal(tokenCount(text, encoding, legacy.library), 1650)
+    assert.equal(tokenCount(text, encoding, legacy.library), originalTokens)
     assert.equal(tokenCount(text, encoding, current.library), 1350)
   }
   const fixture = nativeFixture()
@@ -60,7 +62,7 @@ for (const encoding of ["o200k_base", "cl100k_base"] as const) test(`${encoding}
   let policy = append(emptyPolicy(fixture.session.id), operation("tool-prune", turns(raw).slice(0, 1), rule, legacy))
   const oldPolicy = JSON.stringify(policy)
   const oldWire = projectRequest(fixture.native, raw, fixture.canonical, policy)
-  const expected = `${"HEAD ".repeat(12).trimEnd()}\n\n[Context manager: middle omitted from tool output; original 1650 tokens (${encoding}).]\n\n${" TAIL".repeat(6)}`
+  const expected = `${"HEAD ".repeat(12).trimEnd()}\n\n[Context manager: middle omitted from tool output; original ${originalTokens} tokens (${encoding}).]\n\n${" TAIL".repeat(6)}`
   assert.equal(pruneText(text, rule), expected)
   assert.ok(JSON.stringify(oldWire).includes(JSON.stringify(expected).slice(1, -1)))
   assert.deepEqual(readPolicy({ id: fixture.session.id, metadata: { [KEY]: JSON.parse(oldPolicy) } }), JSON.parse(oldPolicy))

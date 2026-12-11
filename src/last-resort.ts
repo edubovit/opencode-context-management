@@ -1,5 +1,5 @@
 import type { Host } from "./host-contract.ts"
-import type { ModelChoice } from "./model.ts"
+import { visibleParts, type ModelChoice } from "./model.ts"
 import type { Settings } from "./config.ts"
 import { blockMessages, serialize, splitAfter, summaryRangeStart, type Block } from "./context.ts"
 import { contentTokens } from "./metrics.ts"
@@ -14,9 +14,9 @@ export function lastResortRange(blocks: Block[], keep: number, basis: TokenBasis
   while (cut > 0 && tokens < keep) {
     const unit = units[--cut]
     tokens += contentTokens(unit.messages, basis)
-    for (const message of unit.messages) for (const part of message.parts) {
+    for (const message of unit.messages) for (const part of visibleParts(message)) {
       const files = part.type === "file" ? [part] : part.type === "tool" && (part.state.status === "completed" || part.state.status === "error") ? part.state.attachments ?? [] : []
-      for (const file of files) tokens += mediaTokens(file.mime)
+      for (const file of files) tokens += mediaTokens(file.mime, file.url)
     }
   }
   if (!cut) throw new Error(`Last resort has no eligible prefix before the exempt ${keep} token tail`)

@@ -7,7 +7,7 @@ import { fixture } from "./host-fixture.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
 import { KEY, settings } from "../src/config.ts"
-import { POLICY_VERSION } from "../src/ledger.ts"
+import { POLICY_VERSION, readPolicy } from "../src/ledger.ts"
 import { hash, historyHash } from "../src/context.ts"
 import { nativeFixture } from "../test/native-fixtures.ts"
 import { syntheticImage } from "../test/media-fixture.ts"
@@ -21,6 +21,78 @@ const { rememberPolicy } = await import(pathToFileURL(path.resolve(baseline, "re
 const { FALLBACK_BASIS } = await import(pathToFileURL(path.resolve(baseline, "tokens.ts")).href)
 const test = await fixture(oldHost, undefined, { plugin: path.resolve(baseline) })
 const checks: string[] = []
+
+async function prepareForkUpgrade() {
+  const parent = await test.client.session.create({ location: { directory: test.project }, title: "Fork upgrade", model: { providerID: "fixture", id: "fixture" } })
+  const sessionID = parent.id
+  const instructions = (value: string) => test.client.experimental.session.instructions.entry.put({ sessionID, key: "fork", value })
+  const prompt = async (id: string, text: string) => {
+    const start = test.calls.length
+    await test.client.session.prompt({ sessionID: id, text })
+    await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(45000) })
+    assert.equal((await test.client.session.get({ sessionID: id })).outcome, "succeeded")
+    const calls = test.calls.slice(start).filter(call => call.scope.sessionID === id)
+    assert.ok(calls.length)
+    return JSON.stringify(calls[0].wire.messages)
+  }
+  await prompt(sessionID, "EXERCISE_TOOL FORK_FIRST")
+  await instructions("FORK_OLD_INSTRUCTIONS")
+  await prompt(sessionID, "FORK_RETAINED")
+  await prompt(sessionID, "FORK_CUTOFF")
+  const native = await test.client.session.context({ sessionID })
+  const raw = normalize.transcriptView(parent, native)
+  const [first, ...later] = original.turns(original.activeMessages(raw))
+  const pruned = original.append(original.emptyPolicy(sessionID), original.operation("tool-prune-all", [first]))
+  const policy = rememberPolicy(raw, original.append(pruned, { ...original.operation("brief", later), summary: "FORK_CROSSING_SUMMARY" }))
+  await test.client.session.update({ sessionID, metadata: { [KEY]: policy } })
+  const cutoff = native.findIndex(message => message.type === "user" && message.text === "FORK_CUTOFF")
+  assert.ok(cutoff > 0)
+  const prefix = native.slice(0, cutoff)
+  const notice = (message: SessionMessageInfo) => message.type === "system" && message.metadata?.notice === "instructions"
+  const previous = prefix.find(notice)
+  assert.ok(previous)
+  const payloads = (messages: SessionMessageInfo[]) => messages.map(({ id: _id, ...payload }) => payload)
+  return async () => {
+    await instructions("FORK_CURRENT_INSTRUCTIONS")
+    assert.match(await prompt(sessionID, "FORK_AFTER_UPGRADE"), /FORK_CROSSING_SUMMARY/)
+    const latest = (await test.client.session.context({ sessionID })).slice(cutoff).find(notice)
+    assert.ok(latest)
+    const retired = previous.metadata?.instructionDelta === undefined && latest.metadata?.instructionDelta !== undefined
+    for (const committed of [false, true]) {
+      if (committed) {
+        await test.client.session.revert.stage({ sessionID, messageID: native[cutoff].id, files: false })
+        await test.client.session.revert.commit({ sessionID })
+      }
+      const source = await test.client.session.context({ sessionID })
+      const metadata = (await test.client.session.get({ sessionID })).metadata
+      assert.deepEqual(metadata?.[KEY], policy)
+      const child = await test.client.session.fork({ sessionID, ...(!committed && { before: native[cutoff].id }) })
+      const saved = readPolicy(await test.client.session.get({ sessionID: child.id }))
+      assert.deepEqual(saved.operations.map(op => op.mode), ["tool-prune-all"], "The fork hook must own the retained reduction before inspection")
+      const stored = await test.client.message.list({ sessionID: child.id, order: "asc" })
+      assert.deepEqual(payloads(stored.data), payloads(prefix))
+      const copied = await test.client.session.context({ sessionID: child.id })
+      const visible = committed ? source : retired ? prefix.filter(message => !notice(message)) : prefix
+      assert.deepEqual(payloads(copied), payloads(visible))
+      const wire = await prompt(child.id, "Verify fork pruning")
+      assert.match(wire, /FORK_RETAINED/)
+      assert.match(wire, /Tool output pruned/)
+      assert.match(wire, /FORK_CURRENT_INSTRUCTIONS/)
+      assert.doesNotMatch(wire, /HEAD_FIXTURE|FORK_CROSSING_SUMMARY|FORK_CUTOFF|FORK_AFTER_UPGRADE/)
+      if (retired) assert.doesNotMatch(wire, /FORK_OLD_INSTRUCTIONS/)
+      const remote = remoteHost(test.client, child.id)
+      const controller = new Controller(remote.host, child.id, settings((await remote.load()).settings), remote.artifacts)
+      await controller.restoreRanges([saved.operations[0].sourceIDs])
+      assert.match(await prompt(child.id, "Verify fork restoration"), /HEAD_FIXTURE/)
+      await controller.dispose()
+      await remote.close()
+      assert.deepEqual((await test.client.session.get({ sessionID })).metadata, metadata)
+      assert.deepEqual(await test.client.session.context({ sessionID }), source)
+    }
+    checks.push(`partial fork (${retired ? "superseded" : "retained"} instruction notices) and immediate post-commit fork independently restore saved pruning without a parent write`)
+  }
+}
+
 let passed = false
 try {
   const source = await test.client.session.create({ location: { directory: test.project }, model: { providerID: "fixture", id: "fixture" } })
@@ -70,11 +142,13 @@ try {
   await test.client.session.synthetic({ sessionID: continued.id, text: "BACKGROUND_RESULT_BEFORE_UPGRADE" })
   await test.client.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
   const previousOutcome = (await test.client.session.get({ sessionID: continued.id })).outcome
+  const verifyFork = await prepareForkUpgrade()
   const verifyPartition = await preparePartitionUpgrade(test, baseline)
   for (const entry of test.config.plugins) if (typeof entry !== "string") entry.package = path.join(test.repo, "src")
   Object.assign(test.config, { experimental: { ...test.config.experimental, media_blob: true } })
   await writeFile(test.configPath, JSON.stringify(test.config))
   await test.restart(newHost)
+  await verifyFork()
   if (verifyPartition) {
     await verifyPartition()
     checks.push("baseline partition, pruned middle sibling and layered summary preserve exact wire requests and native history across upgrade and restoration")

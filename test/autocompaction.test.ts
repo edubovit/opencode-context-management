@@ -8,9 +8,17 @@ import { Autocompaction } from "../src/autocompaction.ts"
 import { AUTO_KEY, inputBudget, strategy, type Strategy } from "../src/auto-state.ts"
 import { settings, KEY } from "../src/config.ts"
 import { Controller } from "../src/controller.ts"
-import { append, historyHash, operation, readPolicy, turns, project } from "../src/context.ts"
+import { activeMessages, append, historyHash, operation, readPolicy, splitOperation, turns, project, type Policy } from "../src/context.ts"
+import { FALLBACK_BASIS } from "../src/tokens.ts"
+import { protectedMessages } from "../src/history.ts"
+import { pluginHost } from "../src/host.ts"
+import { transcriptView } from "../src/normalize.ts"
+import { projectRequest } from "../src/projection.ts"
 import { Storage } from "../src/storage.ts"
+import { deferred } from "./async.ts"
 import { fixtureHost, pruneRule } from "./fixtures.ts"
+import { mockContext } from "./host-mock.ts"
+import { nativeFixture } from "./native-fixtures.ts"
 import { contentTokens } from "../src/metrics.ts"
 
 async function setup(t: { after(fn: () => Promise<void>): void }, selected: Strategy = "MANUAL", keep = 20000) {
@@ -169,6 +177,115 @@ test("background completion remains protected after replay separates an earlier 
   assert.ok(await outcome instanceof Error)
   assert.deepEqual(data.messages.at(-1), note)
   assert.equal(data.calls.length, 0)
+})
+
+function steeredRequest(data: ReturnType<typeof fixtureHost>["data"]) {
+  const { session: source, native, canonical } = nativeFixture()
+  const session = { ...source, id: data.session.id, model: data.session.model }
+  const notice = { id: "msg_notice", type: "synthetic" as const, text: "ACTIVE_CHILD_REPORT", metadata: { hidden: true }, time: { created: 31 } }
+  const steer = { id: "msg_steer", type: "user" as const, text: "ACTIVE_STEER", time: { created: 32 } }
+  native.push(notice, steer)
+  for (const { id, text } of [notice, steer]) canonical.push({ id, role: "user", content: [{ type: "text", text }] })
+  data.messages = transcriptView(session, native)
+  const input = {
+    model: { providerID: data.model.providerID, modelID: data.model.id },
+    protectedIDs: [...protectedMessages(native)],
+    estimate: (policy: Policy) => policy.operations.length ? 1 : 50000,
+  }
+  return { session, native, canonical, notice, steer, input }
+}
+
+test("manual cleanup refuses the closed turn grouped with a hidden active report, but still accepts earlier turns", async t => {
+  const { data, auto, maintenance } = await setup(t)
+  const { notice, steer, input } = steeredRequest(data)
+  const waiting = auto.beforeRequest(data.messages, input).catch(error => error)
+  await until(() => !!auto.observe(data.session).pause)
+  const loaded = await maintenance.load()
+  const pause = loaded.auto!.pause!
+  const mixed = loaded.blocks.at(-2)!
+  assert.deepEqual(mixed.sourceIDs, ["msg_u2", "msg_a2", notice.id])
+  await assert.rejects(maintenance.summarize("brief", mixed.sourceIDs), /protected/)
+  await assert.rejects(maintenance.deleteRanges([mixed.sourceIDs]), /protected/)
+  const forged = append(loaded.policy, operation("delete", [mixed]))
+  await assert.rejects(auto.commit(data.session.id, { [KEY]: forged }, { revision: loaded.policy.revision, fingerprint: loaded.fingerprint }), /protected/)
+  assert.deepEqual(pause.protectedIDs, [notice.id, steer.id])
+  assert.equal(data.jobs, 0)
+  await maintenance.deleteRanges([loaded.blocks[0].sourceIDs])
+  await auto.command(data.session.id, { action: "resume", pauseID: pause.id })
+  assert.equal(await waiting, undefined)
+})
+
+test("splitting the steered turn preserves the earlier synthetic input and just the final active subturn", async t => {
+  const { data, auto, maintenance } = await setup(t)
+  const { session, native, notice, input } = steeredRequest(data)
+  const assistants = native.filter(message => message.type === "assistant").slice(0, 2).map((message, index) => ({
+    ...message, id: `msg_active_${index}`, content: [...message.content, { type: "text" as const, text: " detail".repeat(26000) }],
+  }))
+  data.messages.push(...transcriptView(session, assistants))
+  input.protectedIDs = [...protectedMessages([...native, ...assistants])]
+  const waiting = auto.beforeRequest(data.messages, input).catch(error => error)
+  await until(() => !!auto.observe(data.session).pause)
+  const loaded = await maintenance.load()
+  await maintenance.splitTurn(loaded.blocks.at(-1)!.sourceIDs, 2)
+  const split = await maintenance.load()
+  assert.deepEqual(split.auto?.pause?.protectedIDs, [notice.id, assistants[1].id])
+  await assert.rejects(maintenance.deleteRanges([split.blocks.at(-3)!.sourceIDs]), /protected/)
+  await assert.rejects(maintenance.deleteRanges([split.blocks.at(-1)!.sourceIDs]), /protected/)
+  auto.cancel(data.session.id)
+  assert.match(String(await waiting), /stopped/)
+})
+
+test("a saved fork boundary leaves the copied answer editable and the new synthetic notice protected", async t => {
+  const { data, auto, maintenance } = await setup(t)
+  const { notice, input, native, canonical } = steeredRequest(data)
+  data.session.metadata![KEY] = { ...readPolicy(data.session), turnEnds: ["msg_a2"] }
+  const waiting = auto.beforeRequest(data.messages, input).catch(error => error)
+  await until(() => !!auto.observe(data.session).pause)
+  const loaded = await maintenance.load()
+  await assert.rejects(maintenance.deleteRanges([[notice.id]]), /protected/)
+  const draft = await maintenance.summarize("brief", loaded.blocks.at(-3)!.sourceIDs)
+  await applySummary(maintenance, draft)
+  await auto.command(data.session.id, { action: "resume", pauseID: loaded.auto!.pause!.id })
+  assert.equal(await waiting, undefined)
+  const projected = projectRequest(native, data.messages, canonical, readPolicy(data.session))
+  assert.deepEqual(projected.slice(-2), canonical.slice(-2))
+  assert.doesNotMatch(JSON.stringify(projected), /QUESTION_2/)
+})
+
+test("a finished text-only subturn can be summarized up to a later synthetic steer", async t => {
+  const { data, auto } = await setup(t, "AUTO_SESSION")
+  const { native, session, notice, steer, input } = steeredRequest(data)
+  const batch = native.find(message => message.id === "msg_a2")!
+  assert.equal(batch.type, "assistant")
+  batch.finish = "tool-calls"
+  batch.content.push({ type: "text", text: " detail".repeat(13000) })
+  const final = { ...batch, id: "msg_final", finish: "stop" as const, content: [{ type: "text" as const, text: " fact".repeat(50000) }] }
+  native.splice(native.indexOf(batch) + 1, 0, final)
+  data.messages = transcriptView(session, native)
+  const prior = turns(activeMessages(data.messages).slice(0, -2)).at(-1)!
+  const split = splitOperation(prior, 2, FALLBACK_BASIS, settings().subturns)
+  data.session.metadata![KEY] = append(readPolicy(data.session), split.operation)
+  await auto.beforeRequest(data.messages, { ...input, estimate: policy => policy.operations.length === 1 ? 65000 : 1 })
+  const saved = readPolicy(data.session).operations.at(-1)!
+  assert.equal(saved.sourceIDs.at(-1), final.id)
+  assert.equal(saved.checkpoint, undefined)
+  assert.ok(!saved.sourceIDs.includes(notice.id) && !saved.sourceIDs.includes(steer.id))
+})
+
+for (const mode of ["AUTO_SESSION", "AUTO_PER_TURN"] as const) test(`${mode} can summarize through the last closed answer without taking a synthetic input before a steer`, async t => {
+  const { data, auto } = await setup(t, mode)
+  const { native, canonical, input } = steeredRequest(data)
+  await auto.beforeRequest(data.messages, input)
+  const policy = readPolicy(data.session)
+  assert.equal(policy.operations.length, 1)
+  assert.equal(policy.operations[0].checkpoint, undefined)
+  assert.deepEqual(policy.operations[0].sourceIDs, activeMessages(data.messages).slice(0, -2).map(message => message.info.id))
+  const selected = data.calls[0].text.split("SELECTED SOURCE — summarize only this section:")[1]
+  assert.match(selected, /ANSWER_2/)
+  assert.doesNotMatch(selected, /ACTIVE_CHILD_REPORT|ACTIVE_STEER/)
+  const projected = projectRequest(native, data.messages, canonical, policy)
+  assert.deepEqual(projected.slice(-2), canonical.slice(-2))
+  assert.doesNotMatch(JSON.stringify(projected), /QUESTION_2/)
 })
 
 for (const mode of ["AUTO_PER_TURN", "AUTO_SESSION"] as const) test(`${mode} reduces only older history and resumes automatically`, async (t) => {
@@ -378,6 +495,139 @@ test("Stop while preparing a suspension cannot publish an orphaned live gate", a
   assert.match(result.message, /stopped before context suspension/)
   assert.equal((await auto.state(data.session.id)).pause, undefined)
   assert.equal(data.jobs, 0)
+})
+
+test("idle during the history read still prevents acquisition if the Stop event has not arrived", async t => {
+  const { data, host, auto } = await setup(t, "AUTO_SESSION")
+  const messages = host.messages
+  host.messages = async id => { data.idle = true; return messages(id) }
+  await assert.rejects(auto.beforeRequest(data.messages), /stopped before context suspension/)
+  assert.equal(auto.observe(data.session).pause, undefined)
+  assert.equal(data.jobs, 0)
+})
+
+test("Stop during the first preflight read revokes only the old hook even when the successor is already busy", async t => {
+  const { data, host, auto } = await setup(t)
+  const first = deferred(), next = deferred()
+  const reads = [first, next]
+  const session = host.session
+  host.session = async id => { await reads.shift()?.promise; return session(id) }
+  const old = auto.beforeRequest(data.messages).catch(error => error)
+  auto.cancel(data.session.id)
+  const successor = auto.beforeRequest(data.messages).catch(error => error)
+  let stopped = false
+  void old.then(() => { stopped = true })
+  try {
+    first.resolve()
+    await until(() => stopped || !!auto.observe(data.session).pause)
+    assert.equal(auto.observe(data.session).pause, undefined)
+    assert.match(String(await old), /stopped before context suspension/)
+    next.resolve()
+    await until(() => !!auto.observe(data.session).pause)
+    const pause = (await auto.state(data.session.id)).pause!
+    assert.equal(pause.phase, "manual")
+    await auto.command(data.session.id, { action: "abort", pauseID: pause.id })
+    assert.match(String(await successor), /aborted/)
+    assert.deepEqual(data.aborted, [data.session.id])
+    assert.equal(data.jobs, 0)
+  } finally {
+    first.resolve()
+    next.resolve()
+    auto.cancel(data.session.id)
+  }
+})
+
+test("a late cancelled publication and finalizer cannot block or clear a successor's notice", async t => {
+  const { data, host, auto } = await setup(t)
+  const held = deferred()
+  const session = host.session
+  const update = host.update
+  const notices: unknown[] = []
+  host.update = async (...args) => { notices.push(args[1][AUTO_KEY]); await update(...args) }
+  let publishing = false
+  host.session = async id => {
+    const snapshot = await session(id)
+    if (!publishing && auto.observe(data.session).pause) {
+      publishing = true
+      await held.promise
+    }
+    return snapshot
+  }
+  const old = auto.beforeRequest(data.messages).catch(error => error)
+  await until(() => publishing)
+  const oldID = auto.observe(data.session).pause!.id
+  auto.cancel(data.session.id)
+  let failed = false
+  const successor = auto.beforeRequest(data.messages).catch(error => { failed = true; return error })
+  try {
+    await until(() => failed || !!auto.observe(data.session).pause)
+    const pause = auto.observe(data.session).pause
+    assert.ok(pause)
+    assert.notEqual(pause.id, oldID)
+    held.resolve()
+    assert.match(String(await old), /stopped/)
+    assert.equal(auto.observe(data.session).pause?.id, pause.id)
+    assert.deepEqual(notices, [{ strategy: "MANUAL", pause }])
+    assert.deepEqual(data.session.metadata![AUTO_KEY], { strategy: "MANUAL", pause })
+    await assert.rejects(auto.command(data.session.id, { action: "abort", pauseID: oldID }), /no longer active/)
+    assert.deepEqual(data.aborted, [])
+    auto.cancel(data.session.id)
+    assert.match(String(await successor), /stopped/)
+    assert.deepEqual(data.session.metadata![AUTO_KEY], { strategy: "MANUAL" })
+  } finally {
+    held.resolve()
+    auto.cancel(data.session.id)
+  }
+})
+
+test("the local estimate path accepts an active-only view and owns the complete native fingerprint", async t => {
+  const { data, auto } = await setup(t, "AUTO_SESSION")
+  const { session, native } = nativeFixture()
+  const idle = native.find(message => message.type === "idle")!
+  data.messages.splice(2, 0, ...transcriptView({ ...session, id: data.session.id }, [idle]))
+  await auto.beforeRequest(activeMessages(data.messages))
+  assert.equal(readPolicy(data.session).operations.length, 1)
+  assert.equal(auto.observe(data.session).pause, undefined)
+})
+
+test("acquisition compares the full hook snapshot before publishing or starting AUTO, even with no Stop event", async t => {
+  const { data, host, auto } = await setup(t, "AUTO_SESSION")
+  const { input } = steeredRequest(data)
+  let writes = 0
+  const update = host.update
+  host.update = async (...args) => { writes++; return update(...args) }
+  const pending = auto.beforeRequest(data.messages, input)
+  data.messages[0].parts = []
+  await assert.rejects(pending, /source changed/)
+  assert.equal(writes, 0)
+  assert.equal(data.jobs, 0)
+  assert.equal(auto.observe(data.session).pause, undefined)
+})
+
+for (const change of ["Stop", "late input"] as const) test(`${change} in the native adapter's final read prevents initial pause publication`, async t => {
+  const { data, host, auto } = await setup(t, "AUTO_SESSION")
+  const { session, native, input } = steeredRequest(data)
+  const mock = mockContext()
+  mock.sessions.set(session.id, { ...session, metadata: { [AUTO_KEY]: { strategy: strategy(data.session) } } })
+  mock.messages.set(session.id, native)
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  host.session = adapter.host.session
+  host.messages = adapter.host.messages
+  host.update = adapter.host.update
+  const context = mock.context.session.context
+  mock.context.session.context = async request => {
+    if (auto.observe(data.session).pause) {
+      if (change === "Stop") auto.cancel(session.id)
+      else native.push({ id: "msg_late", type: "synthetic", text: "Late input", time: { created: 33 } })
+    }
+    return context(request)
+  }
+  const update = t.mock.method(mock.context.session, "update")
+  await assert.rejects(auto.beforeRequest(data.messages, input), change === "Stop" ? /stopped/ : /changed/)
+  assert.equal(update.mock.callCount(), 0)
+  assert.equal(data.jobs, 0)
+  assert.equal(auto.observe(data.session).pause, undefined)
 })
 
 test("oversized synthetic-only context cannot bypass the pre-request budget guard", async (t) => {

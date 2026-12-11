@@ -7,11 +7,14 @@ type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>
 
 export function pruneResult(part: ToolResultPart, mode: "large" | "all", rule: PruneRule | undefined, tool: Tool): ToolResultPart {
-  if (mode === "all") return {
-    ...part, providerMetadata: undefined,
-    result: part.result.type === "error"
-      ? { type: "error", value: { error: { type: "tool.execution", message: TOOL_OUTPUT_PRUNED }, content: [] } }
-      : { type: "text", value: TOOL_OUTPUT_PRUNED },
+  if (mode === "all") {
+    const { native: _native, providerMetadata: _providerMetadata, ...rest } = part
+    return {
+      ...rest,
+      result: part.result.type === "error"
+        ? { type: "error", value: { error: { type: "tool.execution", message: TOOL_OUTPUT_PRUNED }, content: [] } }
+        : { type: "text", value: TOOL_OUTPUT_PRUNED },
+    }
   }
   const outputPath = tool.state.status !== "streaming" && typeof tool.state.metadata?.outputPath === "string" ? tool.state.metadata.outputPath : undefined
   const prune = (text: string) => pruneText(text, rule!, outputPath)

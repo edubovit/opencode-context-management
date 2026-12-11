@@ -49,6 +49,20 @@ test("all steered inputs since the last idle boundary are protected", () => {
   assert.deepEqual([...protectedMessages([{ id: "msg_synthetic", type: "synthetic", text: "Work", time: { created: 1 } }])], ["msg_synthetic"])
 })
 
+test("the active span starts at the first synthetic or user input, skipping ordinary history before it", () => {
+  const { native } = nativeFixture()
+  const old = native.find(message => message.type === "assistant")!
+  const notice = { id: "msg_notice", type: "synthetic" as const, text: "Fork notice", time: { created: 40 } }
+  const reply = { ...old, id: "msg_reply" }
+  const report = { ...notice, id: "msg_report", metadata: { hidden: true } }
+  const steer = { id: "msg_steer", type: "user" as const, text: "Steer", time: { created: 50 } }
+  assert.deepEqual([...protectedMessages([...native, { ...old, id: "msg_prior" }, notice, reply, report, steer])],
+    [notice.id, reply.id, report.id, steer.id])
+  assert.deepEqual([...protectedMessages([old, steer])], [steer.id])
+  assert.deepEqual([...protectedMessages([old, report])], [old.id, report.id])
+  assert.deepEqual([...protectedMessages([notice, ...native, steer])], [steer.id])
+})
+
 test("a busy observation times out locally; unloading cancels its underlying host wait", async () => {
   let calls = 0
   let waitSignal: AbortSignal | undefined

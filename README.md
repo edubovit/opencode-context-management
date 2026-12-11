@@ -95,7 +95,9 @@ The batch screen shows:
 
 Counts marked **≈** use the helper model's local tokenizer mapping or configured fallback, not provider billing totals. Live counts cover generated output across the helper conversation, including size reviews, but exclude input text. Ready counts measure only the accepted draft. Stream fragments are joined before counting; estimates can adjust as text arrives. These counters stay in tokens even when local context totals are switched to characters. They are not completion percentages or ETAs. Providers can buffer output or omit reasoning. Missing updates do not prove an agent is stuck; a progress-read failure does not stop generation or authorize applying a draft.
 
-Summary and edit helpers run in separate, tool-free sessions. They do not report completion to the main session or start another main-model request. Empty, failed, cancelled or incomplete output is rejected. If any assistant response to a helper prompt hits its output limit, a later successful continuation does not make it acceptable: the plugin neither assembles truncated chunks nor accepts only the continuation tail. An additional user or synthetic input before result extraction also rejects the result, including follow-ups admitted by an idle hook.
+Summary and edit helpers run in separate, tool-free sessions. The plugin archives each helper before selecting its model so it cannot change the default for new sessions. Helpers do not report completion to the main session or start another main-model request.
+
+Empty, failed, cancelled, provider-blocked or incomplete output is rejected. If any assistant response to a helper prompt hits its output limit, a later successful continuation does not make it acceptable: the plugin neither assembles truncated chunks nor accepts only the continuation tail. An additional user or synthetic input before result extraction also rejects the result, including follow-ups admitted by an idle hook.
 
 ### Choose the helper's context
 
@@ -169,7 +171,9 @@ AUTO_PER_TURN uses current effective source-content tokens, measured with the ma
 
 Automatic splitting applies only in AUTO_PER_TURN, to an eligible ordinary turn/subturn **strictly above `splitThresholdTokens` (100,000 by default)**. It requests `ceil(content tokens / maxSubturnTokens)` parts, using the same split safeguards and minimum as manual splitting. The default **50,000-token maximum is a soft target**: legal tool boundaries can force larger parts; the minimum remains mandatory. If no valid split exists, normal summary/prefix/last-resort paths remain available. AUTO_SESSION and manual range selection do not automatically split.
 
-Normal cleanup protects active execution and steered inputs. AUTO_PER_TURN can split an oversized active turn; **only the final subturn of that original active turn remains protected**, while earlier subturns become eligible. Other active/steered groups remain protected. If ordinary AUTO attempts cannot make the request fit, **last resort** summarizes the largest safe prefix before the retained tail, even within an unfinished turn. It preserves whole messages/tool pairs, existing summaries, live system instructions and tool definitions. Entry into last resort writes a warning to the log and notifies connected TUIs; splitting does not guarantee its elimination.
+Normal cleanup protects active execution and steered inputs, including a fork notice or background result delivered before the latest prompt. AUTO_PER_TURN can split an oversized active turn; **only the final subturn of that original active turn remains protected**, while earlier subturns become eligible. Other active/steered groups remain protected.
+
+If ordinary AUTO attempts cannot make the request fit, **last resort** summarizes the largest safe prefix before the retained tail, even within an unfinished turn. It preserves whole messages/tool pairs, existing summaries, live system instructions and tool definitions. Entry into last resort writes a warning to the log and notifies connected TUIs; splitting does not guarantee its elimination.
 
 Last resort uses independent prefix-only helpers, with at most **four rounds and 64 requests**. It applies only a complete result that makes the request fit. If no safe prefix exists, generation fails, or the result is still too large, AUTO ends with an error—not a manual pause or an oversized dispatch. Smaller tasks, a larger model or a smaller retained tail may help.
 
@@ -189,9 +193,9 @@ The guard uses compatible provider-reported usage plus estimated changes since t
 - **provider-unpaired:** conservative reconstruction without a captured request sample.
 - **local-fallback:** no compatible report; local estimates use the configured multiplier.
 
-Host upgrades and changes to the model, variant, agent, tokenizer, provider route or model capabilities invalidate incompatible measurements. Changing the session’s model speed or effort while a request is held does not let Resume send the old request under the new selection. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
+Host upgrades and changes to the model, variant, agent, tokenizer, provider route, configured identity or model capabilities invalidate incompatible measurements. Changing the session’s model or effort while a request is held does not let Resume send the old request under the new selection. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
 
-These are forecasts, not exact provider counts. Images/PDFs use rough allowances; typed tool files are not counted as base64 prose. Genuine text/JSON/error payloads remain text-counted. Keep headroom: unknown overhead can prevent Resume even after substantial cleanup.
+These are forecasts, not exact provider counts. The guard uses rough allowances for images and PDFs and estimates inline audio and video from payload size. It does not tokenize typed attachments as base64 prose. Genuine text/JSON/error payloads remain text-counted. OpenCode can filter unsupported attachments or retry a rejected payload with older media removed after the guard runs, even with automatic compaction off. Keep headroom for unknown overhead.
 
 If another plugin routes a request to a different model, the guard needs the **target model’s** input limit. Make that target available in the OpenCode model catalog. If it is hidden and its limits cannot be verified, Context Manager refuses the guarded request rather than using the visible router’s capacity.
 
@@ -280,7 +284,7 @@ These settings apply only to **Prune tools (large)**, not all-output or whole-ca
 
 **`head + tail < threshold` is required.** With defaults, a result above 3,000 tokens keeps up to 1,000 beginning and 500 ending tokens, plus omission/path notices. Non-saving reductions are skipped. Lowering the threshold to `1500` also requires lowering head and/or tail.
 
-Inputs and attachments stay intact. Saved operations pin their rule and tokenizer, so configuration or dependency changes do not reinterpret applied cuts. New operations use the current tokenizer; a separate legacy codec replays saved rules that require it. Do not downgrade after writing operations with a tokenizer the older plugin cannot read. Ctrl+E restores one pruning layer.
+Inputs and attachments stay intact. Saved operations pin their rule and tokenizer, so configuration or dependency changes do not reinterpret applied cuts. New operations use the current tokenizer; older cuts replay with their original versions. Do not downgrade after writing operations with a tokenizer the older plugin cannot read. Ctrl+E restores one pruning layer.
 
 ### Tokenizer and summary model
 
@@ -294,7 +298,7 @@ Inputs and attachments stay intact. Saved operations pin their rule and tokenize
 
 Tokenizer overrides change local estimates and pruning, not real model capacity or the provider's tokenizer. Pruning uses the consuming main model's basis; helpers may use another encoding.
 
-Omit `summarizer` or use `{}` to follow the main model and effort. A dedicated helper model without a variant uses its own default, not the main model's effort. You may set only `variant`; `"default"` explicitly selects the model default. Inspector **m/t** choices override these settings locally without rewriting configuration or switching the main model.
+Omit `summarizer` or use `{}` to follow the main model and effort. If the session has no explicit model, the inspector uses its most recent assistant model and effort when available. Otherwise, choose a model with **m**. A dedicated helper model without a variant uses its own default, not the main model's effort. You may set only `variant`; `"default"` explicitly selects the model default. Inspector **m/t** choices override these settings locally without rewriting configuration or switching the main model.
 
 Model IDs select existing OpenCode models; they do not configure providers, credentials or output limits. Choose sufficient input capacity for the selected helper scope.
 

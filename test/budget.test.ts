@@ -143,6 +143,8 @@ test("model/variant/agent mismatches, failed replies and malformed usage cannot 
     (value: ReturnType<typeof reply>) => { value.error = { type: "aborted", message: "Stopped" } },
     (value: ReturnType<typeof reply>) => { value.finish = undefined },
     (value: ReturnType<typeof reply>) => { value.finish = "error" },
+    (value: ReturnType<typeof reply>) => { value.finish = "content-filter" },
+    (value: ReturnType<typeof reply>) => { value.finish = "unknown" },
     (value: ReturnType<typeof reply>) => { value.tokens = undefined },
     (value: ReturnType<typeof reply>) => { value.tokens!.input = -1 },
     (value: ReturnType<typeof reply>) => { value.tokens!.input = NaN },
@@ -229,8 +231,8 @@ test("multi-parameter freeform updates account for the selected text field and c
   assert.equal(first.at(-1)?.tokens, tokenCount(JSON.stringify(input)))
 })
 
-test("tokenizer upgrades exclude old usage until a fresh current-codec request is paired", () => {
-  const legacy = { ...FALLBACK_BASIS, library: "gpt-tokenizer@4.0.0" as const }
+for (const library of ["gpt-tokenizer@4.0.0", "gpt-tokenizer@4.1.0"] as const) test(`upgrades from ${library} exclude old usage until a fresh current-codec request is paired`, () => {
+  const legacy = { ...FALLBACK_BASIS, library }
   const oldIdentity = { ...identity, scope: budgetScope(identity, legacy, {}) }
   const nextIdentity = { ...identity, scope: budgetScope(identity, FALLBACK_BASIS, {}) }
   assert.notEqual(oldIdentity.scope, nextIdentity.scope)

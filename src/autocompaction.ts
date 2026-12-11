@@ -4,7 +4,7 @@ import type { Host } from "./host-contract.ts"
 import type { Model, ModelChoice, Session } from "./model.ts"
 import { AUTO_KEY, STRATEGIES, inputBudget, strategy, unavailableLimits, type AutoCommand, type AutoControl, type AutoState, type AutoWarning, type Expected, type Pause } from "./auto-state.ts"
 import { AGENT, EDIT_AGENT, KEY, type Settings } from "./config.ts"
-import { append, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, splitOperation, summaryRangeStart, type Block, type Envelope, type Policy } from "./context.ts"
+import { append, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, splitAfter, splitOperation, summaryRangeStart, type Block, type Envelope, type Policy } from "./context.ts"
 import { contentTokens, distribution } from "./metrics.ts"
 import { tokenBasis, type TokenBasis } from "./tokens.ts"
 import { bindPruneRule } from "./text.ts"
@@ -12,17 +12,27 @@ import { Storage } from "./storage.ts"
 import type { BudgetReading } from "./budget.ts"
 import { LastResort, lastResortRange } from "./last-resort.ts"
 
+export type RequestOwner = { busySince?: number; check(): void; release(): void }
+type RequestBudget = {
+  model: ModelChoice
+  effectiveModel?: Model | null
+  protectedIDs: string[]
+  estimate: (policy: Policy) => number | BudgetReading
+  valid?: () => Promise<boolean>
+}
+
 type Gate = {
-  sessionID: string; pause: Pause; readonly fingerprint: string; basis: TokenBasis
+  sessionID: string; pause: Pause & { protectedIDs: string[] }; readonly fingerprint: string; basis: TokenBasis
   inheritedModel: ModelChoice
   protectedHash: string
   activeIDs: ReadonlySet<string>
-  estimate?: (policy: Policy) => number | BudgetReading
-  valid?: () => Promise<boolean>
+  estimate?: RequestBudget["estimate"]
+  valid?: RequestBudget["valid"]
   active: boolean; resolve(): void; reject(error: Error): void; worker?: Pick<Controller, "cancel" | "dispose">
 }
 
 export class Autocompaction implements AutoControl {
+  private requests = new Map<string, RequestOwner>()
   private gates = new Map<string, Gate>()
   private queues = new Map<string, Promise<unknown>>()
   private closed = false
@@ -62,13 +72,19 @@ export class Autocompaction implements AutoControl {
     return { strategy: strategy(session), ...(gate?.active ? { pause: structuredClone(gate.pause) } : {}) }
   }
 
-  private publish(gate: Gate) { return this.locked(gate.sessionID, () => this.publishLocked(gate)) }
+  private publish(gate: Gate, expected?: Expected) { return this.locked(gate.sessionID, () => this.publishLocked(gate, expected)) }
 
-  private async publishLocked(gate: Gate) {
+  private async publishLocked(gate: Gate, expected?: Expected) {
     const current = this.gates.get(gate.sessionID)
     if (current && current !== gate) return
     const session = await this.host.session(gate.sessionID)
-    await this.host.update(gate.sessionID, { ...session.metadata, [AUTO_KEY]: { strategy: strategy(session), ...(gate.active ? { pause: gate.pause } : {}) } })
+    if (this.gates.get(gate.sessionID) !== current) return
+    const active = gate.active
+    if (!active && (session.metadata?.[AUTO_KEY] as AutoState | undefined)?.pause?.id !== gate.pause.id) return
+    const notice = { strategy: strategy(session), ...(active ? { pause: gate.pause } : {}) }
+    await this.host.update(gate.sessionID, { ...session.metadata, [AUTO_KEY]: notice }, expected, () => {
+      if (this.gates.get(gate.sessionID) !== current || gate.active !== active) throw new Error("Suspended session stopped")
+    })
   }
 
   private controller(gate: Gate) {
@@ -97,8 +113,8 @@ export class Autocompaction implements AutoControl {
     this.requireGate(gate)
     if (loaded.session.revert) throw new Error("Session was reverted while suspended. Abort this run before continuing.")
     if (loaded.fingerprint !== gate.fingerprint) throw new Error("Session source changed while suspended. Abort this run before continuing.")
-    const protectedTurn = protectedBlocks(loaded, gate.pause)
-    if (!protectedTurn.length || historyHash(protectedTurn.flatMap((block) => block.messages)) !== gate.protectedHash) throw new Error("The protected active turn changed. Abort this run before continuing.")
+    const protectedTurn = protectedBlocks(loaded.blocks, gate.pause.protectedIDs)
+    if (!protectedTurn.length || historyHash(blockMessages(protectedTurn)) !== gate.protectedHash) throw new Error("The protected active turn changed. Abort this run before continuing.")
     loaded.tokenizer = gate.basis
     loaded.pruneRule = bindPruneRule(this.config.prune, gate.basis)
     const estimate = gate.estimate ? gate.estimate(loaded.policy) : distribution(loaded.blocks, loaded.runtime, gate.basis).total
@@ -107,55 +123,91 @@ export class Autocompaction implements AutoControl {
     return loaded
   }
 
-  async beforeRequest(messages: Envelope[], input?: { model: ModelChoice; effectiveModel?: Model | null; protectedIDs: string[]; estimate: (policy: Policy) => number | BudgetReading; valid?: () => Promise<boolean> }) {
+  // Stop may arrive during the hook's first native read, before there is a gate to cancel.
+  beginRequest(sessionID: string): RequestOwner {
+    if (this.closed) throw new Error("Context manager has been unloaded")
+    if (this.requests.has(sessionID)) throw new Error("A context suspension already owns this session")
+    const owner: RequestOwner = {
+      check: () => {
+        if (this.closed) throw new Error("Context manager unloaded before context suspension could be acquired")
+        if (this.requests.get(sessionID) !== owner) throw new Error("The host stopped before context suspension could be acquired")
+      },
+      release: () => {
+        if (this.requests.get(sessionID) === owner) this.requests.delete(sessionID)
+      },
+    }
+    this.requests.set(sessionID, owner)
+    return owner
+  }
+
+  async beforeRequest(messages: Envelope[], input?: RequestBudget, request?: RequestOwner) {
     if (this.closed) throw new Error("Context manager has been unloaded")
     if (input?.effectiveModel === null) throw new Error(unavailableLimits(input.model))
     const user = messages.findLast((message) => message.info.role === "user")?.info
     const sessionID = user?.sessionID ?? messages[0]?.info.sessionID
     if (!sessionID || (user && [AGENT, EDIT_AGENT, "title", "summary", "compaction"].includes(user.agent))) return
-    const session = await this.host.session(sessionID)
-    if (session.metadata?.context_manager_job) return
-    const choice = input?.model ?? (user?.role === "user" ? user.model : undefined)
-    if (!choice) return
-    const model = input?.effectiveModel ?? (await this.host.models()).find((model) => model.id === choice.modelID && model.providerID === choice.providerID)
-    if (!model) throw new Error(unavailableLimits(choice))
-    const budget = inputBudget(model, this.config.autocompaction.headroom)
-    const basis = tokenBasis(choice, model, this.config.tokenizer)
-    const blocks = project(activeMessages(messages), readPolicy(session))
-    const estimate = input ? input.estimate(readPolicy(session)) : distribution(blocks, await this.storage.capture(session.id), basis).total
-    const tokens = typeof estimate === "number" ? estimate : estimate.tokens
-    if (tokens <= budget.threshold) return
-    if (!user || user.role !== "user") throw new Error("Context exceeds the budget but has no USER turn to protect. Reduce the synthetic input through its owner or use a fresh session.")
-    let resolve!: () => void
-    let reject!: (error: Error) => void
-    const waiting = new Promise<void>((yes, no) => { resolve = yes; reject = no })
-    void waiting.catch(() => {})
-    const raw = await this.host.messages(session.id)
-    const protectedIDs = input?.protectedIDs ?? [user.id]
-    const activeStart = raw.findIndex(message => message.info.id === user.id)
-    if (activeStart < 0) throw new Error("Active USER turn unavailable for context suspension")
-    const activeIDs = new Set(raw.slice(activeStart).map(message => message.info.id))
-    const protectedTurn = initialProtection(project(activeMessages(raw), readPolicy(session)), protectedIDs, activeIDs)
-    if (!protectedTurn.length) throw new Error("Active USER turn unavailable for context suspension")
-    if (await this.host.idle(session.id)) throw new Error("The host stopped before context suspension could be acquired")
-    if (this.closed) throw new Error("Context manager unloaded before context suspension could be acquired")
-    const gate: Gate = {
-      sessionID: session.id, active: true, resolve, reject, basis, activeIDs, inheritedModel: choice,
-      fingerprint: historyHash(raw), protectedHash: historyHash(protectedTurn.flatMap((block) => block.messages)), estimate: input?.estimate, valid: input?.valid,
-      pause: { id: randomUUID(), userID: protectedTurn[0].sourceIDs[0], protectedIDs: protectedTurn.flatMap((block) => block.sourceIDs), phase: strategy(session) === "MANUAL" ? "manual" : "auto", tokens, ...(typeof estimate === "number" ? {} : { accounting: estimate }), ...budget, message: "Context threshold exceeded. Reduce earlier history; active execution input and the final active subturn are protected." },
-    }
-    if (this.gates.has(session.id)) throw new Error("A context suspension already owns this session")
-    this.gates.set(session.id, gate)
+    const incomingFingerprint = historyHash(messages)
+    const owner = request ?? this.beginRequest(sessionID)
+    let gate: Gate | undefined
     try {
-      await this.publish(gate)
+      const session = await this.host.session(sessionID)
+      owner.check()
+      if (session.metadata?.context_manager_job) return
+      const choice = input?.model ?? (user?.role === "user" ? user.model : undefined)
+      if (!choice) return
+      const model = input?.effectiveModel ?? (await this.host.models()).find((model) => model.id === choice.modelID && model.providerID === choice.providerID)
+      owner.check()
+      if (!model) throw new Error(unavailableLimits(choice))
+      const budget = inputBudget(model, this.config.autocompaction.headroom)
+      const basis = tokenBasis(choice, model, this.config.tokenizer)
+      const policy = readPolicy(session)
+      const estimate = input
+        ? input.estimate(policy)
+        : distribution(project(activeMessages(messages), policy), await this.storage.capture(sessionID), basis).total
+      owner.check()
+      const tokens = typeof estimate === "number" ? estimate : estimate.tokens
+      if (tokens <= budget.threshold) return
+      if (!user || user.role !== "user") throw new Error("Context exceeds the budget but has no USER turn to protect. Reduce the synthetic input through its owner or use a fresh session.")
+      const raw = await this.host.messages(sessionID)
+      owner.check()
+      const fingerprint = historyHash(raw)
+      // The hook always supplies the full transcript. Local estimates can omit control records.
+      if (fingerprint !== incomingFingerprint && (input || historyHash(activeMessages(raw)) !== incomingFingerprint))
+        throw new Error("Session source changed before context suspension could be acquired")
+      const protectedIDs = input?.protectedIDs ?? [user.id]
+      const activeStart = raw.findIndex(message => message.info.id === user.id)
+      if (activeStart < 0) throw new Error("Active USER turn unavailable for context suspension")
+      const activeIDs = new Set(raw.slice(activeStart).map(message => message.info.id))
+      const protectedTurn = initialProtection(project(activeMessages(raw), policy), protectedIDs, activeIDs)
+      if (!protectedTurn.length) throw new Error("Active USER turn unavailable for context suspension")
+      if (await this.host.idle(sessionID)) throw new Error("The host stopped before context suspension could be acquired")
+      owner.check()
+      let resolve!: () => void
+      let reject!: (error: Error) => void
+      const waiting = new Promise<void>((yes, no) => { resolve = yes; reject = no })
+      void waiting.catch(() => {})
       const selectedStrategy = strategy(session)
-      if (selectedStrategy !== "MANUAL") this.start(gate, selectedStrategy)
+      gate = {
+        sessionID, active: true, resolve, reject, basis, activeIDs, inheritedModel: choice,
+        fingerprint, protectedHash: historyHash(blockMessages(protectedTurn)), estimate: input?.estimate, valid: input?.valid,
+        pause: {
+          id: randomUUID(), userID: protectedTurn[0].sourceIDs[0], protectedIDs: protectedTurn.flatMap(block => block.sourceIDs),
+          phase: selectedStrategy === "MANUAL" ? "manual" : "auto", tokens, ...(typeof estimate === "number" ? {} : { accounting: estimate }), ...budget,
+          message: "Context threshold exceeded. Reduce earlier history; active execution input and the final active subturn are protected.",
+        },
+      }
+      this.gates.set(sessionID, gate)
+      await this.publish(gate, { revision: policy.revision, fingerprint })
+      if (gate.active && selectedStrategy !== "MANUAL") this.start(gate, selectedStrategy)
       await waiting
     } finally {
-      gate.active = false
-      if (this.gates.get(session.id) === gate) this.gates.delete(session.id)
-      await gate.worker?.dispose().catch(() => {})
-      await this.publish(gate).catch(() => {})
+      if (!request) owner.release()
+      if (gate) {
+        gate.active = false
+        if (this.gates.get(sessionID) === gate) this.gates.delete(sessionID)
+        await gate.worker?.dispose().catch(() => {})
+        await this.publish(gate).catch(() => {})
+      }
     }
   }
 
@@ -181,13 +233,16 @@ export class Autocompaction implements AutoControl {
         await this.locked(gate.sessionID, () => this.resume(gate))
         return
       }
-      const protectedIDs = new Set(gate.pause.protectedIDs ?? [gate.pause.userID])
-      const stop = loaded.blocks.findIndex(block => block.sourceIDs.some(id => protectedIDs.has(id)))
+      const protectedIDs = new Set(gate.pause.protectedIDs)
+      const blocks = separateSyntheticInput(loaded.blocks, gate.pause.userID)
+      const stop = blocks.findIndex(block => block.sourceIDs.some(id => protectedIDs.has(id)))
       if (stop < 0) throw new Error("Protected active turn is no longer present; abort this run")
-      const earlier = loaded.blocks.slice(0, stop)
-      const oversized = (block: Block) => block.kind === "turn" && !block.sourceIDs.some(id => attempted.has(id) || splitAttempted.has(id)) && contentTokens(block.messages, gate.basis) > this.config.autocompaction.splitThresholdTokens
+      const earlier = blocks.slice(0, stop)
+      // Only a whole replay block can be partitioned, even when a summary can end earlier.
+      const partial = blocks !== loaded.blocks ? earlier.at(-1) : undefined
+      const oversized = (block: Block) => block !== partial && block.kind === "turn" && !block.sourceIDs.some(id => attempted.has(id) || splitAttempted.has(id)) && contentTokens(block.messages, gate.basis) > this.config.autocompaction.splitThresholdTokens
       const selection = mode === "AUTO_PER_TURN" ? perTurnSelection(earlier, attempted, this.config.autocompaction.minRangeTokens, gate.basis, oversized) : undefined
-      const splitting = selection?.split ?? (mode === "AUTO_PER_TURN" && !selection?.range ? loaded.blocks.slice(stop).find(block => oversized(block) && block.sourceIDs.every(id => gate.activeIDs.has(id))) : undefined)
+      const splitting = selection?.split ?? (mode === "AUTO_PER_TURN" && !selection?.range ? blocks.slice(stop).find(block => oversized(block) && block.sourceIDs.every(id => gate.activeIDs.has(id))) : undefined)
       if (splitting) {
         for (const id of splitting.sourceIDs) splitAttempted.add(id)
         const count = Math.max(2, Math.ceil(contentTokens(splitting.messages, gate.basis) / this.config.autocompaction.maxSubturnTokens))
@@ -206,11 +261,12 @@ export class Autocompaction implements AutoControl {
       const selected = next ?? earlier
       gate.pause.message = next ? `Compacting ${next.length} earlier turn/subturn block${next.length === 1 ? "" : "s"}.` : "Compacting the whole earlier prefix (one fallback pass)."
       await this.publish(gate)
+      if (!gate.active) return
       const worker = this.controller(gate)
       gate.worker = worker
       let failed = false
       try {
-        const draft = await worker.summarize("compact", selected.flatMap((block) => block.sourceIDs), choice, loaded)
+        const draft = await worker.summarize("compact", selected.flatMap((block) => block.sourceIDs), choice, { ...loaded, blocks })
         if (!gate.active) return
         const candidate = project(activeMessages(loaded.raw, loaded.session.revert), append(loaded.policy, draft.operation))
         const estimate = gate.estimate ? gate.estimate(append(loaded.policy, draft.operation)) : distribution(candidate, loaded.runtime, gate.basis).total
@@ -240,6 +296,7 @@ export class Autocompaction implements AutoControl {
     if (!selectedModel) throw new Error("Last-resort summary model is unavailable")
     gate.pause.message = `Last-resort prefix summary; preserving the newest ≈${range.tokens} tokens unchanged.`
     await this.publish(gate)
+    if (!gate.active) return
     const worker = new LastResort(this.host, gate.sessionID, this.config)
     gate.worker = worker
     try {
@@ -321,7 +378,7 @@ export class Autocompaction implements AutoControl {
     const structural = affected.every(op => op.mode === "partition")
     if (!structural && affected.some(op => op.mode === "partition")) throw new Error("Structural maintenance cannot be combined with content edits")
     if (affected.some((op) => op.checkpoint) && !checkpoint) throw new Error("Last-resort checkpoints require the live automatic controller")
-    if (!checkpoint && !structural && gate && affected.some((op) => op.sourceIDs.some((id) => (gate.pause.protectedIDs ?? [gate.pause.userID]).includes(id)))) throw new Error("The active USER input or final subturn is protected until this run ends")
+    if (!checkpoint && !structural && gate && affected.some((op) => op.sourceIDs.some((id) => gate.pause.protectedIDs.includes(id)))) throw new Error("The active USER input or final subturn is protected until this run ends")
     if (session.revert) throw new Error("Finish native undo/unrevert before context maintenance")
     if (gate?.valid && !await gate.valid()) throw new Error("Model/provider configuration changed while paused. Abort this run before continuing.")
     const projected = project(activeMessages(raw), next)
@@ -337,7 +394,7 @@ export class Autocompaction implements AutoControl {
       const range = lastResortRange(project(activeMessages(raw), before), this.config.autocompaction.lastResortKeepTokens, gate.basis)
       if (hash(affected[0].sourceIDs) !== hash(range.selected.flatMap((block) => block.sourceIDs)) || historyHash(blockMessages(projected.slice(1))) !== historyHash(blockMessages(range.tail))) throw new Error("Last-resort range or exempt tail changed")
     }
-    if (!checkpoint && !structural && gate && historyHash(protectedBlocks({ blocks: projected }, gate.pause).flatMap((block) => block.messages)) !== gate.protectedHash)
+    if (!checkpoint && !structural && gate && historyHash(blockMessages(protectedBlocks(projected, gate.pause.protectedIDs))) !== gate.protectedHash)
       throw new Error("The protected active turn cannot change")
     if (!await this.host.configured()) throw new Error("Context manager has been unloaded")
     if (gate?.valid && !await gate.valid()) throw new Error("Model/provider configuration changed before maintenance commit")
@@ -362,18 +419,27 @@ export class Autocompaction implements AutoControl {
       gate.pause.userID = protection.ids[0]
       gate.protectedHash = protection.hash
     }
-    if (checkpoint && gate) gate.protectedHash = historyHash(blockMessages(protectedBlocks({ blocks: projected }, gate.pause)))
+    if (checkpoint && gate) gate.protectedHash = historyHash(blockMessages(protectedBlocks(projected, gate.pause.protectedIDs)))
     if (gate) { await this.loaded(gate); await this.publishLocked(gate) }
   }
 
-  cancel(sessionID: string) {
+  cancel(sessionID: string, endedAt?: number) {
+    const busySince = this.requests.get(sessionID)?.busySince
+    // Both timestamps come from the host. A queued terminal event can predate the current execution.
+    if (busySince !== undefined && endedAt !== undefined && endedAt < busySince) return
+    this.requests.delete(sessionID)
     const gate = this.gates.get(sessionID)
     if (!gate) return
+    this.gates.delete(sessionID)
     gate.active = false
     void gate.worker?.cancel().catch(() => {})
     gate.reject(new Error("Suspended session stopped"))
   }
-  close() { this.closed = true; for (const id of this.gates.keys()) this.cancel(id) }
+  close() {
+    this.closed = true
+    this.requests.clear()
+    for (const id of this.gates.keys()) this.cancel(id)
+  }
 }
 
 export function perTurnRange(earlier: Block[], attempted: ReadonlySet<string>, minimum: number, basis: TokenBasis): Block[] | undefined {
@@ -397,7 +463,21 @@ function perTurnSelection(earlier: Block[], attempted: ReadonlySet<string>, mini
   }
 }
 
+// Replay groups a synthetic notice with the preceding USER turn. A summary can
+// end at its closed answer without persisting a new partition or taking the notice.
+function separateSyntheticInput(blocks: Block[], firstID: string) {
+  const index = blocks.findIndex(block => block.kind === "turn" && block.sourceIDs.includes(firstID))
+  if (index < 0) return blocks
+  const block = blocks[index]
+  const start = block.sourceIDs.indexOf(firstID)
+  if (!start || block.messages[start].info.kind !== "synthetic") return blocks
+  const [earlier, active] = splitAfter([block], block.sourceIDs[start - 1])
+  if (!earlier.closed) return blocks
+  return [...blocks.slice(0, index), earlier, active, ...blocks.slice(index + 1)]
+}
+
 function initialProtection(blocks: Block[], ids: string[], activeIDs: ReadonlySet<string>) {
+  if (!activeIDs.has(ids[0])) blocks = separateSyntheticInput(blocks, ids[0])
   const protectedTurn = blocks.filter(block => block.sourceIDs.some(id => ids.includes(id)))
   const active = blocks.filter(block => block.sourceIDs.every(id => activeIDs.has(id)))
   const tail = active.at(-1)
@@ -408,8 +488,9 @@ function initialProtection(blocks: Block[], ids: string[], activeIDs: ReadonlySe
 function structuralProtection(raw: Envelope[], before: Policy, operations: Policy["operations"], basis: TokenBasis, limits: Settings["subturns"], gate?: Gate) {
   let policy = before
   let blocks = project(raw, policy)
-  let ids = gate ? protectedBlocks({ blocks }, gate.pause).flatMap(block => block.sourceIDs) : []
-  if (gate && historyHash(blockMessages(protectedBlocks({ blocks }, gate.pause))) !== gate.protectedHash) throw new Error("The protected active turn changed")
+  let protectedTurn = gate ? protectedBlocks(blocks, gate.pause.protectedIDs) : []
+  if (gate && historyHash(blockMessages(protectedTurn)) !== gate.protectedHash) throw new Error("The protected active turn changed")
+  let ids = protectedTurn.flatMap(block => block.sourceIDs)
   for (const op of operations) {
     const selected = blocks.filter(block => block.sourceIDs.some(id => op.sourceIDs.includes(id)))
     if (hash(selected.flatMap(block => block.sourceIDs)) !== hash(op.sourceIDs)) throw new Error("Structural maintenance must select complete current blocks")
@@ -425,15 +506,19 @@ function structuralProtection(raw: Envelope[], before: Policy, operations: Polic
       const tail = projected.findLast(block => block.sourceIDs.some(id => op.sourceIDs.includes(id)))!
       ids = [...ids.filter(id => !op.sourceIDs.includes(id)), ...tail.sourceIDs]
     }
-    ids = projected.filter(block => block.sourceIDs.some(id => ids.includes(id))).flatMap(block => block.sourceIDs)
+    if (gate) {
+      protectedTurn = protectedBlocks(projected, ids)
+      ids = protectedTurn.flatMap(block => block.sourceIDs)
+    }
     blocks = projected
   }
   if (gate && !ids.length) throw new Error("Structural maintenance cannot remove active protection")
-  return { ids, hash: historyHash(blockMessages(blocks.filter(block => block.sourceIDs.some(id => ids.includes(id))))) }
+  return { ids, hash: historyHash(blockMessages(protectedTurn)) }
 }
 
-function protectedBlocks(loaded: Pick<Loaded, "blocks">, pause: Pause) {
-  return loaded.blocks.filter((block) => block.sourceIDs.some((id) => (pause.protectedIDs ?? [pause.userID]).includes(id)))
+function protectedBlocks(blocks: Block[], ids: string[]) {
+  const protectedIDs = new Set(ids)
+  return separateSyntheticInput(blocks, ids[0]).filter(block => block.sourceIDs.some(id => protectedIDs.has(id)))
 }
 
 function changedOperations(before: Policy, next: Policy) {

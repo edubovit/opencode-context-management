@@ -35,12 +35,15 @@ type PruningLayer = {
 }
 
 export function activeMessages(messages: Envelope[], revert?: Session["revert"]) {
-  const visible = messages.filter((message) => !["idle", "system", "model-switched", "agent-switched", "location-switched"].includes(message.info.kind))
-  if (revert) {
-    const index = visible.findIndex((m) => m.info.id === revert.messageID)
-    if (index >= 0) return visible.slice(0, index)
-  }
-  return visible
+  const index = revert ? messages.findIndex(message => message.info.id === revert.messageID) : -1
+  const retained = index < 0 ? messages : messages.slice(0, index)
+  return retained.filter(message => !["idle", "system", "model-switched", "agent-switched", "location-switched"].includes(message.info.kind))
+}
+
+function completedAnswer(messages: Envelope[]) {
+  const last = messages.findLast(message => message.info.kind === "user" || message.info.kind === "assistant")?.info
+  return last?.role === "assistant" && !!last.time.completed && !!last.finish && !["tool-calls", "unknown"].includes(last.finish) &&
+    !messages.some(message => message.parts.some(part => part.type === "tool" && ["pending", "running"].includes(part.state.status)))
 }
 
 export function turns(messages: Envelope[]): Block[] {
@@ -52,12 +55,7 @@ export function turns(messages: Envelope[]): Block[] {
     block.messages.push(message)
     block.sourceIDs.push(message.info.id)
   }
-  for (const block of result) {
-    const last = block.messages.findLast((message) => ["user", "assistant"].includes(message.info.kind))?.info ?? block.messages.at(-1)!.info
-    block.closed = block.messages[0].info.role === "user" && last.role === "assistant" &&
-      !!last.time.completed && !!last.finish && !["tool-calls", "unknown"].includes(last.finish) &&
-      !block.messages.some((m) => m.parts.some((p) => p.type === "tool" && ["pending", "running"].includes(p.state.status)))
-  }
+  for (const block of result) block.closed = block.messages[0].info.role === "user" && completedAnswer(block.messages)
   for (const block of result) if (block.messages[0].info.kind === "shell" && block.messages.every(m => m.info.kind === "shell" || m.info.kind === "synthetic"))
     block.closed = summaryStart(block.messages)
   return result
@@ -276,7 +274,7 @@ export function project(active: Envelope[], policy: Policy, observe?: (op: Opera
       const block = selected[0]
       if (selected.length !== 1 || (block.kind !== "compact" && block.kind !== "brief") || !block.summaryID || block.summaryID !== op.targetID)
         throw new Error("Summary revision target is no longer visible")
-      blocks[start] = { ...block, messages: replacement({ ...op, id: block.summaryID, mode: block.kind }, selected).messages }
+      if (!unavailable?.has(last)) blocks[start] = { ...block, messages: replacement({ ...op, id: block.summaryID, mode: block.kind }, selected).messages }
       continue
     }
     if (op.mode === "delete") {
@@ -288,7 +286,7 @@ export function project(active: Envelope[], policy: Policy, observe?: (op: Opera
       })
       continue
     }
-    if (["tool-prune", "tool-prune-all", "tool-delete", "prune-reason"].includes(op.mode)) {
+    if (op.mode === "tool-prune" || op.mode === "tool-prune-all" || op.mode === "tool-delete" || op.mode === "prune-reason") {
       for (const b of selected.flatMap(ordinaryLeaves)) {
         const before: PruningLayer["before"] = {
           messages: b.messages, pruned: withPruning([b], pruned)[0].pruned,
@@ -377,7 +375,11 @@ export function project(active: Envelope[], policy: Policy, observe?: (op: Opera
       blocks.splice(start, selected.length, ...expanded)
       continue
     }
-    const summary = replacement(op, selected)
+    // A summary reaching a verified reverted suffix will be opened or discarded.
+    // Keep its layer for later expand operations without fabricating missing shell or user input.
+    const summary: Block = unavailable?.has(last)
+      ? { kind: op.mode, sourceIDs: op.sourceIDs, messages: [], closed: true, summaryID: op.id }
+      : replacement(op, selected)
     summary.previous = withPruning(selected, pruned)
     blocks.splice(start, selected.length, summary)
   }
@@ -506,7 +508,8 @@ function sliceOrdinary(block: Block, start: number, end = block.sourceIDs.length
 }
 
 function segmentClosed(messages: Envelope[], subturn?: Block["subturn"]) {
-  return !!subturn && !!messages.length && terminalToolBatch(messages.at(-1)!) || turns(messages)[0]?.closed === true
+  if (subturn && messages.length) return terminalToolBatch(messages.at(-1)!) || completedAnswer(messages)
+  return turns(messages)[0]?.closed === true
 }
 
 export const TOOL_OUTPUT_PRUNED = "[Tool output pruned]"

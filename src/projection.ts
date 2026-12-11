@@ -1,14 +1,20 @@
-import { Message, type AssistantMessage, type ToolResultPart } from "@opencode/ai"
+import { Message, TextPart, type AssistantMessage, type ToolResultPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
+import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 import { hash, activeMessages, project, replacement, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { pruneResult } from "./tool-result.ts"
 import { omittedContent, retainsReasoning } from "./normalize.ts"
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>
-type Entry = { message: Message; sourceIDs: string[]; anchor: number; slot: number; summaryID?: string; rules: Map<string, string> }
+type Entry = { message: SessionRequestMessage; sourceIDs: string[]; anchor: number; slot: number; summaryID?: string; rules: Map<string, string> }
 
-export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly Message[], policy: Policy, target?: Assistant["model"]): Message[] {
+// Hooks expose providerMetadata; AI constructors and earlier hooks can supply native.
+function hasProviderState(value: object) {
+  return ("native" in value && !!value.native) || ("providerMetadata" in value && !!value.providerMetadata)
+}
+
+export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: Assistant["model"]): SessionRequestMessage[] {
   if (!policy.operations.length) return [...incoming]
   if (policy.operations.every(op => op.mode === "partition")) {
     project(activeMessages(raw), policy)
@@ -97,7 +103,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
     const normalized = replacement({ ...op, id: summaryID }, selected)
     removeEntries(removed)
     entries.push(...normalized.messages.map((message, slot): Entry => ({
-      message: Message.make({ id: message.info.id, role: message.info.role, content: message.parts.flatMap((part) => part.type === "text" ? [Message.text(part.text)] : []) }),
+      message: Message.make({ id: message.info.id, role: message.info.role, content: message.parts.flatMap((part) => part.type === "text" ? [TextPart.make(part.text)] : []) }),
       sourceIDs: [...op.sourceIDs], anchor, slot, summaryID, rules: new Map(),
     })))
     return removed
@@ -163,7 +169,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
     entries = entries.flatMap((entry): Entry[] => {
       if (entry.summaryID || !entry.sourceIDs.some((id) => sources.has(id))) return [entry]
       const message = entry.message
-      if ("providerMetadata" in message && message.providerMetadata) throw new Error("Opaque message-level provider state cannot be safely edited")
+      if (hasProviderState(message)) throw new Error("Opaque message-level provider state cannot be safely edited")
       if (message.role !== "assistant" && message.role !== "tool") return [entry]
       const owner = entry.sourceIDs[0]
       const original = originals.get(owner)
@@ -177,7 +183,7 @@ export function projectRequest(native: readonly SessionMessageInfo[], raw: Envel
       }
       const result = (part: ToolResultPart) => {
         if (!["tool-prune", "tool-prune-all"].includes(op.mode) || rules.get(part.id) === "all" || rules.get(part.id) === signature) return part
-        if (part.providerExecuted && part.providerMetadata) throw new Error("Opaque provider-executed tool results cannot be pruned safely; delete the complete call with reasoning instead")
+        if (part.providerExecuted && hasProviderState(part)) throw new Error("Opaque provider-executed tool results cannot be pruned safely; delete the complete call with reasoning instead")
         const next = pruneResult(part, op.mode === "tool-prune" ? "large" : "all", op.rule, tools.get(owner)!.get(part.id)!)
         if (next !== part) rules.set(part.id, signature)
         return next

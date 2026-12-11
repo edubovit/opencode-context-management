@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ENCODINGS } from "./tokens.ts"
 
-export const VERSION = "4.8.2"
+export const VERSION = "4.8.3"
 export const KEY = "opencode_context_manager"
 export const AGENT = "context-manager-summarizer"
 export const EDIT_AGENT = "context-manager-editor"

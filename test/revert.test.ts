@@ -33,6 +33,39 @@ test("revert opens a crossing summary without changing the saved redo state; com
   assert.deepEqual(revertPolicy(f.raw, f.policy), f.policy)
 })
 
+test("a control record is a positional revert boundary even though it has no editable row", () => {
+  const f = fixture()
+  f.save({ ...operation("brief", f.blocks()), summary: "HIDDEN_SUFFIX" })
+  for (const messageID of ["msg_idle0", "msg_system"]) {
+    const prefix = f.raw.slice(0, f.raw.findIndex(message => message.info.id === messageID))
+    const visible = activeMessages(f.raw, { messageID })
+    assert.deepEqual(visible, activeMessages(prefix))
+    assert.deepEqual(project(visible, revertPolicy(f.raw, f.policy, messageID)), project(activeMessages(prefix), revertPolicy(prefix, f.policy)))
+  }
+})
+
+test("cold revert discards a removed shell summary subtree without reconstructing the shell as a user", () => {
+  const f = fixture()
+  f.save(operation("tool-prune-all", f.blocks()))
+  const shell = { id: "msg_shell", type: "shell" as const, shellID: "sh_fixture", command: "echo REMOVED", status: "exited" as const, time: { created: 31, completed: 32 } }
+  f.raw.push(...transcriptView(f.session, [shell]))
+  const shellBlock = f.blocks().at(-1)!
+  assert.deepEqual(shellBlock.sourceIDs, [shell.id])
+  f.save({ ...operation("brief", [shellBlock]), summary: "REMOVED" })
+  f.save({ ...operation("revise", f.blocks().slice(-1)), targetID: f.blocks().at(-1)!.summaryID, summary: "REVISED" })
+  f.save({ ...operation("compact", f.blocks()), summary: "CROSSES" })
+  const prefix = f.raw.slice(0, f.raw.findIndex(message => message.info.id === "msg_u2"))
+  const policy = revertPolicy(prefix, JSON.parse(JSON.stringify(f.policy)))
+  assert.deepEqual(policy, revertPolicy(f.raw, f.policy, "msg_u2"))
+  assert.doesNotMatch(JSON.stringify(policy), /msg_shell|REMOVED|REVISED|CROSSES/)
+  const retained = project(activeMessages(prefix), policy)
+  assert.ok(retained.every(block => block.allToolsPruned))
+  assert.deepEqual(project(activeMessages(prefix), append(policy, operation("expand", retained))).flatMap(block => block.messages), activeMessages(prefix))
+  const changed = structuredClone(prefix)
+  changed[0].parts = []
+  assert.throws(() => revertPolicy(changed, f.policy), /changed/)
+})
+
 test("nested revised summaries and pruning retain only complete earlier layers and remain independently restorable", () => {
   const f = fixture()
   f.save({ ...operation("tool-prune-all", f.blocks()), pruneReason: true })
@@ -277,6 +310,53 @@ test("unrelated metadata arriving during reconciliation is merged without replac
   assert.equal(mock.sessions.get(f.session.id)!.metadata?.another_plugin, "NEW_VALUE")
   await adapter.close()
 })
+
+for (const transition of ["fork", "revert"] as const) {
+  for (const change of ["policy", "location", "boundary", "unrelated", "history"] as const) {
+    test(`${transition} rechecks ${change} after the final context read before writing`, async t => {
+      const f = fixture()
+      f.save({ ...operation("brief", f.blocks().slice(1)), summary: "LATER" })
+      const mock = mockContext()
+      const parent = { ...f.session, metadata: { [KEY]: f.policy } }
+      mock.sessions.set(parent.id, parent)
+      mock.messages.set(parent.id, f.native)
+      const id = transition === "fork" ? "ses_copy" : parent.id
+      if (transition === "fork") {
+        mock.sessions.set(id, { ...structuredClone(parent), id, fork: { sessionID: parent.id, boundary: { type: "through", messageID: f.native.at(-1)!.id } } })
+        mock.messages.set(id, f.native.map(message => ({ ...structuredClone(message), id: `copy_${message.id}` })))
+      } else {
+        mock.messages.set(id, f.native.slice(0, f.native.findIndex(message => message.id === "msg_u2")))
+      }
+      const adapter = pluginHost(mock.context)
+      t.after(() => adapter.close())
+      const session = mock.sessions.get(id)!
+      const context = mock.context.session.context
+      let reads = 0
+      mock.context.session.context = async input => {
+        if (input.sessionID === id && ++reads === 2) {
+          if (change === "policy") session.metadata = { [KEY]: emptyPolicy(id) }
+          if (change === "location") session.location = { directory: "/new" }
+          if (change === "boundary") session.revert = { messageID: "msg_u1" }
+          if (change === "unrelated") session.metadata!.other = "new"
+          if (change === "history") mock.messages.get(id)![0].time.created++
+        }
+        return context(input)
+      }
+      const update = mock.context.session.update
+      let writes = 0
+      mock.context.session.update = async input => { writes++; return update(input) }
+      if (change === "unrelated") {
+        assert.equal((await adapter.nativeSession(id)).metadata?.other, "new")
+        assert.equal(session.metadata?.other, "new")
+        assert.equal(writes, 1)
+      } else {
+        await assert.rejects(adapter.nativeSession(id), /changed|differs/i)
+        assert.equal(writes, 0)
+      }
+      assert.equal(reads, 2)
+    })
+  }
+}
 
 test("a commit racing a staged read cannot return the old staged policy to the next request", async () => {
   const f = fixture()

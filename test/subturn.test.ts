@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test, type TestContext } from "node:test"
-import { Message, ToolCallPart } from "@opencode/ai"
+import { Message, TextPart, ToolCallPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { activeMessages, append, blockMessages, emptyPolicy, hash, historyHash, operation, project, readPolicy, replacement, splitOperation, summaryRangeStart, validatePartition, type Operation } from "../src/context.ts"
 import { Controller } from "../src/controller.ts"
@@ -38,7 +38,7 @@ function fixture() {
     return [
       Message.make({ id: message.id, role: "assistant", content: message.content.map(part => part.type === "tool"
         ? ToolCallPart.make({ id: part.id, name: part.name, input: tool.state.input })
-        : part.type === "reasoning" ? { type: "reasoning", text: part.text, providerMetadata: { fixture: part.native! } } : Message.text(part.text)) }),
+        : part.type === "reasoning" ? { type: "reasoning", text: part.text, native: { fixture: part.native! } } : TextPart.make(part.text)) }),
       Message.tool({ id: tool.id, name: tool.name, result: { type: "content", value: tool.state.content } }),
     ]
   })

@@ -1,5 +1,6 @@
 import { Message } from "@opencode/ai"
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
+import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 
 export function nativeSession(id = "ses_native"): SessionInfo {
   return { id, projectID: "project", agent: "build", model: { providerID: "fixture", id: "model" }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, location: { directory: "/fixture" }, time: { created: 1, updated: 1 }, metadata: { unrelated: "keep" } }
@@ -8,7 +9,7 @@ export function nativeSession(id = "ses_native"): SessionInfo {
 export function nativeFixture() {
   const session = nativeSession()
   const native: SessionMessageInfo[] = []
-  const canonical: Message[] = []
+  const canonical: SessionRequestMessage[] = []
   for (let n = 0; n < 3; n++) {
     const user = { id: `msg_u${n}`, type: "user" as const, text: `QUESTION_${n}`, time: { created: n * 10 + 1 } }
     native.push(user)
@@ -27,11 +28,12 @@ export function nativeFixture() {
       ],
     }
     native.push(assistant)
-    canonical.push(Message.make({ id: assistant.id, role: "assistant", content: [
+    // The hook keeps providerMetadata, while Message.make renames it to native.
+    canonical.push({ id: assistant.id, role: "assistant", content: [
       { type: "reasoning", text: `REASON_${n}`, providerMetadata: { fixture: { signature: `proof_${n}` } } },
       { type: "tool-call", id: `call_${n}`, name: "fixture", input: { untouched: n } },
       { type: "text", text: `ANSWER_${n}` },
-    ] }), Message.tool({ id: `call_${n}`, name: "fixture", result: { type: "text", value: output } }))
+    ] }, Message.tool({ id: `call_${n}`, name: "fixture", result: { type: "text", value: output } }))
     native.push({ id: `msg_idle${n}`, type: "idle", outcome: "succeeded", time: { created: n * 10 + 5 } })
   }
   return { session, native, canonical }

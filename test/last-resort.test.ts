@@ -47,6 +47,20 @@ test("default tail preserves at least 20000 local tokens inside one unfinished t
   assert.deepEqual(blockMessages([...range.selected, ...range.tail]), raw)
 })
 
+test("last-resort tail counts visible media but cannot satisfy the tail with a host-omitted tool", () => {
+  const raw = messages()
+  const last = raw.at(-1)!
+  const tool = last.parts[0]
+  assert.ok(last.info.role === "assistant" && tool.type === "tool" && tool.state.status === "completed")
+  tool.state.attachments = [{ type: "file", mime: "video/mp4", url: "data:video/mp4;base64,AAAA", id: "clip", sessionID: last.info.sessionID, messageID: last.info.id }]
+  const keep = contentTokens([last]) + 1500
+  assert.deepEqual(blockMessages(lastResortRange(turns(raw), keep, FALLBACK_BASIS).tail), [last])
+  last.info.omittedPartIDs = [tool.id]
+  const tail = blockMessages(lastResortRange(turns(raw), 1500, FALLBACK_BASIS).tail)
+  assert.ok(tail.length > 1)
+  assert.ok(contentTokens(tail) >= 1500)
+})
+
 test("last resort accepts a verified subturn after the original prompt subturn is deleted", () => {
   const source = messages("ses_test", 6)
   const raw = [source[0], ...source.filter(message => message.info.role === "assistant")]

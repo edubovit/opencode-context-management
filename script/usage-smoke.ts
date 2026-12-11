@@ -341,6 +341,54 @@ try {
   assert.equal((await automatic.load()).policy.operations.length, 0)
   checks.push("automatic helpers still reject provider-anchored oversized follow-ups and never release an oversized main request")
 
+  const supportsMediaRecovery = !/^2\.4\.[345]$/.test(test.hostVersion)
+  if (supportsMediaRecovery) {
+    const { controller } = await make()
+    const { sessionID } = controller
+    test.respond(() => undefined)
+    test.usage(() => undefined)
+    // Five seconds of silent 16 kHz, mono, signed 16-bit PCM.
+    const wav = Buffer.alloc(44 + 160000)
+    wav.write("RIFF")
+    wav.writeUInt32LE(wav.length - 8, 4)
+    wav.write("WAVEfmt ", 8)
+    wav.writeUInt32LE(16, 16)
+    wav.writeUInt16LE(1, 20)
+    wav.writeUInt16LE(1, 22)
+    wav.writeUInt32LE(16000, 24)
+    wav.writeUInt32LE(32000, 28)
+    wav.writeUInt16LE(2, 32)
+    wav.writeUInt16LE(16, 34)
+    wav.write("data", 36)
+    wav.writeUInt32LE(wav.length - 44, 40)
+    const data = wav.toString("base64")
+    const file = { uri: `data:audio/wav;base64,${data}`, name: "clip.wav", source: { type: "inline" as const } }
+    const files = [0, 10].map(start => ({ ...file, mention: { start, end: start + 9, text: "@clip.wav" } }))
+    await test.client.session.prompt({ sessionID, text: "@clip.wav @clip.wav", files })
+    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
+    const original = await test.client.session.context({ sessionID })
+    const stored = original.find(message => message.type === "user")!
+    assert.equal(stored.files?.length, 2)
+    const checkClip = async () => {
+      const units = (await storage.budget(sessionID))!.pending!.units
+      assert.equal(units.filter(unit => unit.tokens === Math.ceil(data.length / 650)).length, 1)
+      const wire = JSON.stringify(test.calls.at(-1)!.wire.messages)
+      assert.equal(wire.match(/Attached file: clip\.wav/g)?.length, 1)
+      assert.equal(wire.match(/does not support audio input/g)?.length, 1)
+      assert.ok(!wire.includes(data))
+    }
+    await checkClip()
+    const ids = (await controller.load()).blocks[0].sourceIDs
+    await controller.deleteRanges([ids])
+    await send(sessionID, "CHECK_REMOVED_CLIP")
+    assert.doesNotMatch(JSON.stringify(test.calls.at(-1)!.wire.messages), /clip\.wav|does not support audio input/)
+    await controller.restoreRanges([ids])
+    await send(sessionID, "CHECK_RESTORED_CLIP")
+    await checkClip()
+    assert.deepEqual((await test.client.session.context({ sessionID })).slice(0, original.length), original)
+    checks.push("duplicate inline audio is counted once before host filtering, removed and restored with its label on the next request")
+  }
+
   for (const reported of [false, true]) {
     const { controller: media } = await make("AUTO_PER_TURN")
     await test.client.session.switchModel({ sessionID: media.sessionID, model: { providerID: "fixture", id: "fixture" } })
@@ -371,6 +419,33 @@ try {
     assert.ok(measured!.local < 40000)
     assert.equal((await media.load()).policy.operations.length, 0)
     checks.push(`large tool image reaches the next request intact without false AUTO or tail failure (${reported ? "provider-matched" : "local-fallback"})`)
+
+    if (!reported && supportsMediaRecovery) {
+      await media.prune((await media.load()).blocks[0].sourceIDs, { reasoning: true })
+      const saved = (await media.load()).policy
+      const retryStart = test.calls.length
+      test.respond(() => test.calls.length === retryStart + 1
+        ? { error: { status: 413, code: "request_too_large", message: "Request body too large" } }
+        : undefined)
+      await send(media.sessionID, "RETRY_WITHOUT_SCREENSHOT")
+      const retry = test.calls.slice(retryStart)
+      assert.equal(retry.length, 2)
+      assert.ok(JSON.stringify(retry[0].wire.messages).includes(image.uri))
+      assert.ok(!JSON.stringify(retry[1].wire.messages).includes(image.uri))
+      assert.match(JSON.stringify(retry[1].wire.messages), /image was removed to reduce the request size/)
+      for (const call of retry) {
+        assert.equal(call.scope.sessionID, media.sessionID)
+        const messages = JSON.stringify(call.wire.messages)
+        assert.equal(messages.split("RETRY_WITHOUT_SCREENSHOT").length, 2)
+        assert.doesNotMatch(messages, /REASONING_FIXTURE/)
+      }
+      const after = await test.client.session.context({ sessionID: media.sessionID })
+      assert.equal((await test.client.session.get({ sessionID: media.sessionID })).outcome, "succeeded")
+      assert.deepEqual(after.slice(0, native.length), native)
+      assert.ok(!after.some(message => message.type === "compaction"))
+      assert.deepEqual((await media.load()).policy, saved)
+      checks.push("payload recovery retries without inline media, preserving the saved prune, native history and a single prompt")
+    }
 
     if (reported) {
       const state = (await storage.budget(media.sessionID))!

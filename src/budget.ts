@@ -39,11 +39,11 @@ function partUnit(part: ContentPart, id: string, basis: TokenBasis): BudgetUnit 
   if (part.type === "tool-result") return {
     key: hash([part.type, id, { id: part.id, name: part.name, result: part.result }]),
     tokens: part.result.type === "content"
-      ? part.result.value.reduce((sum, item) => sum + (item.type === "text" ? tokenCount(item.text, basis.encoding, basis.library) : mediaTokens(item.mime)), 0)
+      ? part.result.value.reduce((sum, item) => sum + (item.type === "text" ? tokenCount(item.text, basis.encoding, basis.library) : mediaTokens(item.mime, item.uri)), 0)
       : tokenCount(JSON.stringify(part.result), basis.encoding, basis.library),
   }
   if (part.type === "compaction") return unit(part.type, id, part, part.text ?? "", basis)
-  const tokens = part.type === "media" ? mediaTokens(part.media.mediaType) : 0
+  const tokens = part.type === "media" ? mediaTokens(part.media.mediaType, part.media.source) : 0
   return { key: hash([part.type, id, part]), tokens }
 }
 
@@ -73,7 +73,8 @@ function matches(saved: z.infer<typeof prefixSchema>, native: readonly SessionMe
 }
 
 function reported(message: Assistant, identity: BudgetIdentity) {
-  if (message.error || !message.finish || message.finish === "error" || message.time.completed === undefined || !message.tokens || message.agent !== identity.agent ||
+  if (message.error || !message.finish || ["error", "content-filter", "unknown"].includes(message.finish) ||
+      message.time.completed === undefined || !message.tokens || message.agent !== identity.agent ||
       message.model.providerID !== identity.model.providerID || message.model.id !== identity.model.id ||
       (message.model.variant ?? "default") !== (identity.model.variant ?? "default")) return
   const values = [message.tokens.input, message.tokens.cache.read, message.tokens.cache.write, message.tokens.output, message.tokens.reasoning]

@@ -5,6 +5,8 @@ import { Controller } from "../src/controller.ts"
 import { settings } from "../src/config.ts"
 import { operation, readPolicy } from "../src/context.ts"
 import { applySummary } from "./fixtures.ts"
+import { nativeFixture } from "./native-fixtures.ts"
+import { sessionView, transcriptView } from "../src/normalize.ts"
 import { setupController as setup } from "./controller-fixture.ts"
 import { deferred } from "./async.ts"
 
@@ -37,6 +39,35 @@ test("generation stays inactive and carries the current model/effort and full ba
   await applySummary(controller, draft)
   assert.equal(readPolicy(data.session).operations[0].summary, "Selected facts")
   assert.deepEqual(data.removed, [draft.jobID])
+})
+
+test("an unselected session uses its latest available assistant model and variant, never blank IDs or a global guess", async t => {
+  const { data, host, controller, storage } = await setup(t)
+  const { session, native } = nativeFixture()
+  session.id = data.session.id
+  delete session.model
+  const model = { providerID: "test", id: "model", variant: "high" }
+  const latest = native.findLast(message => message.type === "assistant")!
+  latest.model = model
+  data.session = sessionView(session)
+  data.messages = transcriptView(session, native)
+  const other = { ...data.model, id: "other" }
+  host.models = async () => [other, data.model]
+  const config = settings({ tokenizer: { overrides: { "test/model": "cl100k_base" } } })
+  const implicit = new Controller(host, session.id, config, storage)
+  t.after(() => implicit.dispose())
+  const loaded = await implicit.load()
+  assert.equal(loaded.session.model, undefined)
+  assert.equal(loaded.tokenizer.encoding, "cl100k_base")
+  const draft = await implicit.summarize("brief", loaded.blocks[0].sourceIDs)
+  assert.deepEqual(draft.model, { providerID: "test", modelID: "model", variant: "high" })
+  data.session.model = { providerID: "test", id: "other" }
+  assert.equal(controller.defaultModel(await controller.load())?.modelID, "other")
+  delete data.session.model
+  host.models = async () => [other]
+  assert.equal(controller.defaultModel(await controller.load()), undefined)
+  data.messages = data.messages.slice(0, 1)
+  assert.equal(controller.defaultModel(await controller.load()), undefined)
 })
 
 test("a visibility-only reasoning reduction can be saved and restored without rewriting the legacy preimage", async t => {

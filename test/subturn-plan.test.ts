@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { contentTokens } from "../src/metrics.ts"
 import { effectiveMessages, type AssistantMessage, type Envelope, type ToolPart } from "../src/model.ts"
 import { planSubturns } from "../src/subturn-plan.ts"
-import { FALLBACK_BASIS, type TokenBasis } from "../src/tokens.ts"
+import { ENCODINGS, FALLBACK_BASIS, TOKENIZER_LIBRARIES, type TokenBasis } from "../src/tokens.ts"
 
 function batch(id: string, ...sizes: number[]): Envelope & { info: AssistantMessage } {
   const sessionID = "ses_plan"
@@ -215,7 +215,7 @@ test("supplied main encoding and pinned tokenizer library drive all measurements
   })
   const messages = [first, last]
   const totals = new Set<number>()
-  for (const encoding of ["o200k_base", "cl100k_base"] as const) for (const library of ["gpt-tokenizer@4.0.0", "gpt-tokenizer@4.1.0"] as const) {
+  for (const encoding of ENCODINGS) for (const library of TOKENIZER_LIBRARIES) {
     const basis: TokenBasis = { ...FALLBACK_BASIS, encoding, library, source: "configured override", providerID: "main", modelID: "chosen" }
     const minimum = contentTokens([first], basis)
     totals.add(minimum)

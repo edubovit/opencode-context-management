@@ -10,7 +10,7 @@ type MessageBase = {
 }
 export type UserMessage = MessageBase & { role: "user"; model: ModelChoice }
 export type AssistantMessage = MessageBase & {
-  role: "assistant"; providerID: string; modelID: string
+  role: "assistant"; providerID: string; modelID: string; variant?: string
   finish?: string; error?: unknown; retainReasoning?: true; omittedPartIDs?: string[]; stripNativePartID?: string; shell?: { settled: boolean; background: boolean }; tokens: Usage; cost: number
 }
 export type Message = UserMessage | AssistantMessage

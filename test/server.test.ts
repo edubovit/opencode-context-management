@@ -12,11 +12,12 @@ import { transcriptView } from "../src/normalize.ts"
 import { SUMMARY_EDIT_SYSTEM, SUMMARIZER_SYSTEM } from "../src/summarize.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 import { mockContext } from "./host-mock.ts"
-import { Message } from "@opencode/ai"
+import { Message, TextPart } from "@opencode/ai"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { pruneRule } from "./fixtures.ts"
 import { Autocompaction } from "../src/autocompaction.ts"
 import { tokenCount } from "../src/tokens.ts"
+import { deferred } from "./async.ts"
 
 const call = { signal: new AbortController().signal, error: (...args: unknown[]) => { throw new Error(String(args[1])) } }
 
@@ -78,6 +79,85 @@ test("fork accounting excludes copied reports until its own request receives usa
   const capture = await mock.store.capture(session.id)
   assert.equal(capture?.budget?.source, "provider-matched")
   assert.equal(capture?.budget?.reported?.messageID, reply.id)
+})
+
+for (const stage of ["route lookup", "budget write", "capture write"] as const) test(`Stop during ${stage} cannot overwrite the next request`, async t => {
+  const sessionID = "ses_native"
+  const entered = deferred(), release = deferred(), stop = deferred(), stopped = deferred()
+  let blocked = false
+  const hold = async () => {
+    blocked = true
+    entered.resolve()
+    await release.promise
+    blocked = false
+  }
+  const mock = await setup(t, mock => {
+    mock.sessions.get(sessionID)!.time.busy = 200
+    Object.assign(mock.context.event, {
+      async *subscribe() {
+        await stop.promise
+        yield { type: "session.execution.interrupted", created: 201, data: { sessionID, reason: "user" } }
+        stopped.resolve()
+      },
+    })
+  })
+  const get = mock.context.provider.get
+  const saveBudget = mock.store.saveBudget.bind(mock.store)
+  const saveCapture = mock.store.saveCapture.bind(mock.store)
+  if (stage === "route lookup") t.mock.method(mock.context.provider, "get", async (...args: Parameters<typeof get>) => { await hold(); return get(...args) }, { times: 1 })
+  if (stage === "budget write") t.mock.method(mock.store, "saveBudget", async (...args: Parameters<typeof saveBudget>) => { await hold(); return saveBudget(...args) }, { times: 1 })
+  if (stage === "capture write") t.mock.method(mock.store, "saveCapture", async (...args: Parameters<typeof saveCapture>) => { await hold(); return saveCapture(...args) }, { times: 1 })
+  const { native, canonical } = nativeFixture()
+  mock.messages.set(sessionID, native)
+  const run = (text: string) => mock.hooks.get("context")!({
+    sessionID, agent: "build", model: { providerID: "fixture", id: "model" },
+    messages: [...canonical], system: [{ type: "text", text }], tools: {}, options: {},
+  })
+  const old = assert.rejects(run("OLD_REQUEST"), /stopped/)
+  await entered.promise
+  stop.resolve()
+  await stopped.promise
+  const budget = mock.store.budget.bind(mock.store)
+  mock.store.budget = async id => {
+    assert.ok(stage === "route lookup" || !blocked, "The next request must wait for an admitted write")
+    return budget(id)
+  }
+  const next = run("NEW_REQUEST")
+  if (stage !== "route lookup") setImmediate(() => release.resolve())
+  await next
+  const saved = await mock.store.budget(sessionID)
+  release.resolve()
+  await old
+  assert.deepEqual(await mock.store.budget(sessionID), saved)
+  assert.ok((await mock.store.capture(sessionID))?.system?.includes("NEW_REQUEST"))
+})
+
+test("a delayed terminal event for a previous execution cannot cancel a new primary request", async t => {
+  const sessionID = "ses_native"
+  const deliver = deferred(), consumed = deferred()
+  const mock = await setup(t, mock => {
+    mock.sessions.get(sessionID)!.time.busy = 200
+    Object.assign(mock.context.event, {
+      async *subscribe() {
+        await deliver.promise
+        yield { type: "session.execution.succeeded", created: 199, data: { sessionID } }
+        consumed.resolve()
+      },
+    })
+  })
+  const get = mock.context.provider.get
+  mock.context.provider.get = async input => {
+    deliver.resolve()
+    await consumed.promise
+    return get(input)
+  }
+  const { native, canonical } = nativeFixture()
+  mock.messages.set(sessionID, native)
+  await mock.hooks.get("context")!({
+    sessionID, agent: "build", model: { providerID: "fixture", id: "model" },
+    messages: canonical, system: [{ type: "text", text: "CURRENT" }], tools: {}, options: {},
+  })
+  assert.ok((await mock.store.capture(sessionID))?.system?.includes("CURRENT"))
 })
 
 test("a different host or folded tool declaration cannot reuse a historical request anchor", async t => {
@@ -235,7 +315,7 @@ test("committed revert resets historical usage scope and matches the new request
   assert.equal((await mock.store.capture(session.id))?.budget?.reported?.messageID, reply.id)
 })
 
-for (const [target, field] of [["provider", "compatibility"], ["model", "compatibility"], ["provider", "canonical"], ["model", "canonical"], ["model", "capabilities"]] as const) test(`${target} ${field} changes reset usage and invalidate a held request`, async (t) => {
+for (const [target, field] of [["provider", "compatibility"], ["model", "compatibility"], ["provider", "canonical"], ["model", "canonical"], ["model", "capabilities"], ["provider", "identity"]] as const) test(`${target} ${field} changes reset usage and invalidate a held request`, async (t) => {
   const mock = await setup(t)
   const data = nativeFixture()
   const session = mock.sessions.get("ses_native")!
@@ -248,7 +328,8 @@ for (const [target, field] of [["provider", "compatibility"], ["model", "compati
   const models = mock.context.model.list
   if (target === "provider") mock.context.provider.get = async () => {
     const result = await provider({ providerID: "fixture" })
-    return { ...result, data: { ...result.data, ...(changed === undefined ? {} : definition()) } }
+    const update = field === "identity" ? { experimental: { identity: changed ? "fixture-identity-a" : "fixture-identity-b" } } : definition()
+    return { ...result, data: { ...result.data, ...(changed === undefined ? {} : update) } }
   }
   else mock.context.model.list = async () => {
     const result = await models()
@@ -267,6 +348,7 @@ for (const [target, field] of [["provider", "compatibility"], ["model", "compati
   assert.notEqual(reset.scope, previous.scope)
   assert.equal(reset.anchor, undefined)
   assert.equal(reset.excludedReports?.length, 3)
+  assert.doesNotMatch(JSON.stringify([reset, await mock.store.capture(session.id)]), /fixture-identity-/)
   assert.equal((await mock.store.capture(session.id))?.budget?.source, "local-fallback")
   assert.deepEqual(next.messages, data.canonical)
   assert.deepEqual(next.options, { maxTokens: 32000 })
@@ -308,10 +390,25 @@ test("V2 summary helpers receive isolated system context and no advertised tools
   assert.deepEqual(event.options, { maxTokens: 4096 })
 })
 
+test("native undo prevents helper creation and further prompts while allowing cleanup", async t => {
+  const mock = await setup(t)
+  const sessionID = "ses_native"
+  const jobID = await mock.rpc.createJob({ sessionID, purpose: "summary" }, call)
+  assert.equal(typeof jobID, "string")
+  if (typeof jobID !== "string") throw new Error("Missing helper")
+  mock.sessions.get(sessionID)!.revert = { messageID: "msg_u0" }
+  await assert.rejects(mock.rpc.createJob({ sessionID, purpose: "summary" }, call), /undo\/unrevert/)
+  await assert.rejects(mock.rpc.generate({ sessionID, jobID, purpose: "summary", text: "Review", model: { providerID: "fixture", modelID: "model" } }, call), /undo\/unrevert/)
+  assert.equal(mock.state.created.length, 1)
+  assert.equal(mock.state.prompts.length, 0)
+  await mock.rpc.removeJob({ sessionID, jobID }, call)
+  assert.equal(mock.sessions.has(jobID), false)
+})
+
 test("only helpers strip chronological tool declarations, preserving mixed system text and metadata", async t => {
   const mock = await setup(t)
   const add = Message.make(Message.tools({ add: [{ name: "injected", description: "Not a helper tool", inputSchema: { type: "object" } }] }))
-  const mixed = { ...Message.make(Message.tools({ remove: ["other"] })), id: "msg_mixed", content: [Message.text("Keep this note")], metadata: { keep: true } }
+  const mixed = { ...Message.make(Message.tools({ remove: ["other"] })), id: "msg_mixed", content: [TextPart.make("Keep this note")], metadata: { keep: true } }
   const plain = Message.user("Keep the input")
   const messages = [add, mixed, plain]
   for (const hook of ["context", "generate"]) for (const agent of [AGENT, EDIT_AGENT, "build"]) {
@@ -529,17 +626,17 @@ test("tool spilling does not re-label a native preview as full output or bypass 
   assert.equal(spill.mock.callCount(), 0)
 })
 
-test("speed selections use the effective catalog ref and tier, not the base API ID or speed label", async t => {
+test("catalog aliases use the effective model and service tier, not the base API ID or display name", async t => {
   const mock = await setup(t)
   const session = mock.sessions.get("ses_native")!
   const list = mock.context.model.list
-  let faster = true
+  let name = "Fast"
   let serviceTier = "priority"
   let supportsSystemUpdates = true
   mock.context.model.list = async () => {
     const result = await list()
     const base = { ...result.data[0], canonical: "openai", modelID: "gpt-5.5" }
-    return { ...result, data: [base, { ...base, id: "model-fast", settings: { serviceTier }, compatibility: { supportsSystemUpdates }, experimental: { speed: { base: base.id, id: "fast", faster } } }] }
+    return { ...result, data: [base, { ...base, id: "model-fast", name, settings: { serviceTier }, compatibility: { supportsSystemUpdates } }] }
   }
   let valid!: () => Promise<boolean>
   t.mock.method(Autocompaction.prototype, "beforeRequest", async (...[, input]: Parameters<Autocompaction["beforeRequest"]>) => { valid = input!.valid! })
@@ -556,11 +653,11 @@ test("speed selections use the effective catalog ref and tier, not the base API 
   const previous = await run(standard)
   assert.equal(previous.anchor?.reportID, report.id)
   session.model = fast
-  assert.equal(await valid(), false, "Switching speed while held cannot resume the standard request")
+  assert.equal(await valid(), false, "Switching models while held cannot resume the standard request")
   const switched = await run(fast)
   assert.notEqual(switched.scope, previous.scope)
   assert.equal(switched.anchor, undefined)
-  faster = false
+  name = "Priority"
   assert.equal(await valid(), true, "Display metadata does not change how the provider receives the request")
   serviceTier = "flex"
   assert.equal(await valid(), false)

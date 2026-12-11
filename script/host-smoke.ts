@@ -32,13 +32,14 @@ const send = async (controller: Controller, text: string) => {
   const info = await test.client.session.get({ sessionID: controller.sessionID })
   assert.equal(info.outcome, "succeeded", JSON.stringify(await test.client.session.context({ sessionID: controller.sessionID })))
 }
+const waitForPlugin = (directory: string) => test.until(async () => {
+  const list = await test.client.plugin.list({ location: { directory } })
+  const item = list.data.find((item) => item.id === "context-manager")
+  if (item?.state.status === "failed") throw new Error(item.state.error)
+  return item?.state.status === "active" && item.features.tui
+}, "production plugin loading at the session location")
 try {
-  await test.until(async () => {
-    const list = await test.client.plugin.list({ location: { directory: test.project } })
-    const item = list.data.find((item) => item.id === "context-manager")
-    if (item?.state.status === "failed") throw new Error(item.state.error)
-    return item?.state.status === "active" && item.features.tui
-  }, "production plugin loading")
+  await waitForPlugin(test.project)
   checks.push("production V2 server and automatic TUI discovery")
   const guard = await make()
   await send(guard, "Nonempty context for manual native compaction")
@@ -190,11 +191,24 @@ try {
   await controller.prune(loaded.blocks[0].sourceIDs)
   loaded = await controller.load()
   const before = structuredClone(loaded.blocks[0])
+  if (!/^2\.(4\.|5\.0$)/.test(test.hostVersion)) {
+    const start = test.calls.length
+    test.respond(() => ({ text: "PARTIAL_DRAFT", refusal: "STRUCTURED_REFUSAL", finish: "stop" }))
+    await assert.rejects(controller.summarize("brief", before.sourceIDs), /content-filter|blocked the response/i)
+    test.respond(() => undefined)
+    assert.equal(test.calls.length, start + 1)
+    const refused = test.calls[start].scope.sessionID
+    assert.notEqual(refused, controller.sessionID)
+    await assert.rejects(test.client.session.get({ sessionID: refused }), isSessionNotFoundError)
+    assert.deepEqual((await controller.load()).policy, loaded.policy)
+    checks.push("structured refusal despite stop rejects the entire draft, removes the helper and leaves owner policy intact")
+  }
   const draft = await controller.summarize("compact", loaded.blocks[0].sourceIDs)
   assert.ok(draft.attempts >= 1 && draft.attempts <= 2)
   await applySummary(controller, draft)
   await send(controller, "Observe compact summary now")
   assert.match(JSON.stringify(test.requests.at(-1)?.messages), /Context manager compact summary/)
+  assert.doesNotMatch(JSON.stringify(test.requests.at(-1)?.messages), /PARTIAL_DRAFT|STRUCTURED_REFUSAL/)
   const summary = (await controller.load()).blocks[0]
   const view = await controller.summary(summary.summaryID!)
   await controller.editSummary(view, "MANUAL_KEEP ROOT_FACT")
@@ -360,6 +374,41 @@ try {
   assert.equal(queueHistory.filter((message) => message.type === "user").length, 4)
   checks.push("steered/queued inputs during pause delivered exactly once; no fabricated continuation")
 
+  const handoff = await make()
+  const interruptedID = handoff.sessionID
+  const control = handoff.host.auto!
+  await send(handoff, "OLDER_HISTORY " + " fact".repeat(13000))
+  await test.client.session.switchModel({ sessionID: interruptedID, model: { providerID: "fixture", id: "small" } })
+  const requestsBeforeStop = test.calls.length
+  await test.client.session.prompt({ sessionID: interruptedID, text: "STOP_BEFORE_STEER" })
+  const old = await test.until(async () => (await control.state(interruptedID)).pause, "first held request")
+  await test.client.session.prompt({ sessionID: interruptedID, text: "PARKED_QUEUE", delivery: "queue" })
+  await test.client.session.prompt({ sessionID: interruptedID, text: "NEXT_STEER", delivery: "steer" })
+  await test.client.session.interrupt({ sessionID: interruptedID, resume: true })
+  const successor = await test.until(async () => {
+    const pause = (await control.state(interruptedID)).pause
+    return pause?.id !== old.id ? pause : undefined
+  }, "successor owns a new suspension")
+  assert.equal(successor.phase, "manual")
+  await assert.rejects(control.command(interruptedID, { action: "resume", pauseID: old.id }), /no longer active/)
+  assert.equal(test.calls.length, requestsBeforeStop)
+  const held = await handoff.load()
+  const steer = held.raw.find(message => message.parts.some(part => part.type === "text" && part.text === "NEXT_STEER"))!
+  assert.ok(successor.protectedIDs?.includes(steer.info.id))
+  await applySummary(handoff, await handoff.summarize("brief", held.blocks[0].sourceIDs))
+  await control.command(interruptedID, { action: "resume", pauseID: successor.id })
+  await test.client.session.wait({ sessionID: interruptedID }, { signal: AbortSignal.timeout(45000) })
+  const resumed = test.calls.slice(requestsBeforeStop).filter(call => call.scope.sessionID === interruptedID)
+  assert.equal(resumed.length, 1)
+  const resumedWire = JSON.stringify(resumed[0].wire.messages)
+  assert.equal(resumedWire.match(/NEXT_STEER/g)?.length, 1)
+  assert.doesNotMatch(resumedWire, /PARKED_QUEUE|OLDER_HISTORY/)
+  await send(handoff, "NORMAL_WAKE")
+  const history = await test.client.session.context({ sessionID: interruptedID })
+  for (const text of ["STOP_BEFORE_STEER", "NEXT_STEER", "PARKED_QUEUE", "NORMAL_WAKE"])
+    assert.equal(history.filter(message => message.type === "user" && message.text === text).length, 1)
+  checks.push("Stop hands the steer to a fresh gate, leaves queued input parked until normal wake and rejects stale Resume")
+
   const stopped = await make()
   await send(stopped, "OVER_BUDGET " + "Earlier useful facts. ".repeat(4500))
   await test.client.session.switchModel({ sessionID: stopped.sessionID, model: { providerID: "fixture", id: "small" } })
@@ -397,6 +446,8 @@ try {
   const observer = remoteHost(test.client, child.id, true)
   const beforeMove = await observer.load()
   assert.ok(beforeMove.messages.some(m => m.parts.some(p => p.type === "text" && p.text === "MOVE_CHILD_SOURCE")))
+  const childCalls = () => test.calls.filter(call => call.scope.sessionID === child.id).length
+  const callsBeforeMove = childCalls()
   const destination = path.join(test.root, "moved")
   await mkdir(destination)
   await test.client.session.move({ sessionID: moved.sessionID, directory: destination })
@@ -405,10 +456,14 @@ try {
     await test.until(async () => (await test.client.session.get({ sessionID })).location.directory === destination, "session family move")
   }
   await assert.rejects(rpc.observe({ sessionID: child.id }, { location: { directory: test.project } }), { type: "rejected", message: "Session location changed; reopen the observer" })
+  await waitForPlugin(destination)
   const afterMove = await observer.load()
   assert.deepEqual(afterMove.session.metadata, beforeMove.session.metadata)
   assert.deepEqual(afterMove.messages.slice(0, beforeMove.messages.length), beforeMove.messages)
-  assert.deepEqual(afterMove.messages.slice(beforeMove.messages.length).map(m => m.info.kind), ["location-switched", "idle"])
+  const moveRecords = afterMove.messages.slice(beforeMove.messages.length).map(m => m.info.kind)
+  // Since 2.4.5 an idle session moves directly, without a new execution.
+  assert.deepEqual(moveRecords, /^2\.4\.[34]$/.test(test.hostVersion) ? ["location-switched", "idle"] : ["location-switched"])
+  assert.equal(childCalls(), callsBeforeMove)
   assert.equal((await test.client.session.get({ sessionID: child.id })).parentID, moved.sessionID)
   await observer.close()
   await test.until(async () => test.client.session.get({ sessionID: orphanCandidate }).then(() => false, error => {

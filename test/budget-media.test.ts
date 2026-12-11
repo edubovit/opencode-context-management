@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { Media, Message, type ToolResultPart } from "@opencode/ai"
+import { Media, MediaPart, Message, type ToolResultPart } from "@opencode/ai"
 import { budgetUnits, estimateBudget, type BudgetState } from "../src/budget.ts"
 import { FALLBACK_BASIS, tokenCount } from "../src/tokens.ts"
 import { syntheticImage } from "./media-fixture.ts"
@@ -11,7 +11,7 @@ const measure = (message: Message) => budgetUnits([message], [], {}, FALLBACK_BA
 test("typed tool-result images use the same allowance as direct media, never encoded-byte text counts", () => {
   const image = result({ type: "content", value: [syntheticImage] })
   const before = JSON.stringify(image)
-  const direct = Message.user([Message.media(Media.base64(syntheticImage.uri.split(",")[1], syntheticImage.mime))])
+  const direct = Message.user([MediaPart.make(Media.base64(syntheticImage.uri.split(",")[1], syntheticImage.mime))])
   assert.equal(measure(image).tokens, measure(direct).tokens)
   assert.equal(measure(image).tokens, 1500)
   assert.equal(JSON.stringify(image), before)
@@ -29,6 +29,26 @@ test("mixed tool content counts every text part and image/PDF without tokenizing
   const remote = result({ type: "content", value: [{ ...syntheticImage, uri: "https://fixture.invalid/image.png?" + "long-query".repeat(10000) }] })
   assert.equal(measure(remote).tokens, 1500)
   assert.equal(measure(result({ type: "content", value: [] })).tokens, 0)
+})
+
+test("inline audio and video use payload size for direct media and tool results, independent of URI headers", () => {
+  const file = (mime: string, data: string) => result({ type: "content", value: [{ type: "file", mime, uri: `data:${mime};base64,${data}` }] })
+  const direct = (media: Media.Asset) => Message.user([MediaPart.make(media)])
+  const audio = "AAAA".repeat(325)
+  assert.equal(measure(file("Audio/WAV; rate=16000", audio)).tokens, 2)
+  assert.equal(measure(direct(Media.base64(audio, "audio/wav"))).tokens, 2)
+  assert.equal(measure(direct(Media.bytes(new Uint8Array(975), "audio/wav"))).tokens, 2)
+  assert.equal(measure(direct(Media.bytes(new Uint8Array(976), "audio/wav"))).tokens, 3)
+  assert.equal(measure(file("video/mp4", audio)).tokens, 1500)
+  const video = "AAAA".repeat(200000)
+  const clip = measure(file("video/mp4", video))
+  assert.equal(clip.tokens, 1600)
+  assert.equal(measure(direct(Media.base64(video, "video/mp4"))).tokens, 1600)
+  assert.notEqual(clip.key, measure(file("video/mp4", "BBBB" + video.slice(4))).key)
+  const url = "https://fixture.invalid/audio?" + "x".repeat(10000)
+  assert.equal(measure(direct(Media.url(url, { mediaType: "audio/wav" }))).tokens, 0)
+  assert.equal(measure(result({ type: "content", value: [{ type: "file", mime: "audio/wav", uri: url }] })).tokens, 0)
+  assert.equal(measure(file("APPLICATION/PDF; version=1.7", audio)).tokens, 2000)
 })
 
 test("text, JSON, errors and tool inputs still count base64 that is actually serialized as text", () => {

@@ -1,4 +1,4 @@
-import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
+import type { SessionInfo, SessionMessageInfo, SessionUpdateInput } from "@opencode/client"
 import type { PluginContext } from "../src/host.ts"
 import { nativeSession } from "./native-fixtures.ts"
 import type { RpcHandlers } from "@opencode/plugin/promise/rpc"
@@ -7,7 +7,7 @@ import type { ContextManager } from "../src/rpc.ts"
 export function mockContext() {
   const sessions = new Map<string, SessionInfo>([["ses_native", nativeSession()]])
   const messages = new Map<string, SessionMessageInfo[]>([["ses_native", []]])
-  const state = { finish: "stop", failure: false, prompts: [] as string[], created: [] as Record<string, unknown>[], removed: [] as string[], interrupted: [] as string[], switchWait: Promise.resolve(), version: "2.2.5" }
+  const state = { finish: "stop", failure: false, prompts: [] as string[], created: [] as Record<string, unknown>[], removed: [] as string[], interrupted: [] as string[], switchWait: Promise.resolve(), version: "2.5.1" }
   const hooks = new Map<string, (event: unknown) => Promise<void>>()
   const agents = new Map<string, Record<string, unknown>>()
   const rpc = {} as RpcHandlers<typeof ContextManager>
@@ -19,10 +19,15 @@ export function mockContext() {
       get: async ({ sessionID }: { sessionID: string }) => { const value = sessions.get(sessionID); if (!value) throw new Error("Session missing"); return structuredClone(value) },
       context: async ({ sessionID }: { sessionID: string }) => structuredClone(messages.get(sessionID) ?? []),
       wait: async () => {},
-      update: async ({ sessionID, metadata }: { sessionID: string; metadata: SessionInfo["metadata"] }) => { sessions.get(sessionID)!.metadata = structuredClone(metadata) },
+      update: async ({ sessionID, metadata, archived }: SessionUpdateInput) => {
+        const session = sessions.get(sessionID)!
+        if (metadata !== undefined) session.metadata = structuredClone(metadata)
+        if (archived) session.time.archived = session.time.updated
+        if (archived === false) delete session.time.archived
+      },
       create: async (input: Record<string, unknown>) => {
         state.created.push(input)
-        const value = { ...nativeSession(`ses_job${++jobs}`), ...input } as SessionInfo
+        const value = { ...nativeSession(`ses_job${++jobs}`), model: undefined, ...input } as SessionInfo
         sessions.set(value.id, value); messages.set(value.id, [])
         return structuredClone(value)
       },

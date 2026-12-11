@@ -32,7 +32,7 @@ export class Controller {
   async load(): Promise<Loaded> {
     const [session, raw, runtime, models, auto, idle] = await Promise.all([this.host.session(this.sessionID), this.host.messages(this.sessionID), this.storage.capture(this.sessionID), this.host.models(), this.host.auto?.state(this.sessionID), this.host.readOnly ? this.host.idle(this.sessionID) : undefined])
     const policy = session.revert ? revertPolicy(raw, readPolicy(session), session.revert.messageID) : readPolicy(session)
-    const active = sessionModel(session, raw)
+    const active = sessionModel(session, raw, models)
     const model = models.find((m) => m.id === active?.modelID && m.providerID === active.providerID)
     const tokenizer = tokenBasis(active, model, this.config.tokenizer)
     return { session, raw, policy, blocks: project(activeMessages(raw, session.revert), policy), fingerprint: historyHash(raw), runtime, models, tokenizer, pruneRule: bindPruneRule(this.config.prune, tokenizer), usage: lastReportedUsage(raw), auto, idle }
@@ -237,7 +237,7 @@ export class Controller {
   }
 
   defaultModel(loaded: Loaded): ModelChoice | undefined {
-    const model = sessionModel(loaded.session, loaded.raw)
+    const model = sessionModel(loaded.session, loaded.raw, loaded.models)
     if (!model && !this.config.summarizer.modelID) return undefined
     return {
       providerID: this.config.summarizer.providerID ?? model!.providerID,
@@ -313,8 +313,9 @@ export class Controller {
       throw new Error("Session or policy changed; refresh before applying")
     const added = next.operations.slice(expected.revision)
     if (added.some(op => op.mode === "partition")) {
-      const choice = sessionModel(session, raw)
-      const model = (await this.host.models()).find(model => model.id === choice?.modelID && model.providerID === choice.providerID)
+      const models = await this.host.models()
+      const choice = sessionModel(session, raw, models)
+      const model = models.find(model => model.id === choice?.modelID && model.providerID === choice.providerID)
       const basis = tokenBasis(choice, model, this.config.tokenizer)
       let policy = readPolicy(session)
       for (const op of added) {
@@ -332,8 +333,17 @@ export class Controller {
   }
 }
 
-function sessionModel(session: Session, raw: Envelope[]): ModelChoice | undefined {
-  const last = raw.findLast((message) => message.info.role === "user")?.info
+function sessionModel(session: Session, raw: Envelope[], models: Model[]): ModelChoice | undefined {
   const active = session.model
-  return active ? { providerID: active.providerID, modelID: active.id, variant: active.variant } : last?.role === "user" ? last.model : undefined
+  if (active) return { providerID: active.providerID, modelID: active.id, variant: active.variant }
+  // An unselected session can continue on its own last model, independently of the server default.
+  const history = activeMessages(raw, session.revert)
+  const last = history.findLast(message => message.info.kind === "assistant")?.info
+  if (last?.role === "assistant") {
+    const { providerID, modelID, variant } = last
+    if (models.some(model => model.providerID === providerID && model.id === modelID)) return { providerID, modelID, variant }
+    return undefined
+  }
+  const user = history.findLast(message => message.info.role === "user")?.info
+  return user?.role === "user" && user.model.providerID && user.model.modelID ? user.model : undefined
 }

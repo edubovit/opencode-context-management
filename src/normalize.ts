@@ -97,6 +97,7 @@ export function transcriptView(session: SessionInfo, messages: readonly SessionM
     if (message.type === "assistant") return {
       info: {
         ...base, role: "assistant" as const, agent: message.agent, providerID: message.model.providerID, modelID: message.model.id,
+        ...(!session.model && message.model.variant && message.model.variant !== "default" ? { variant: message.model.variant } : {}),
         time: { created: message.time.created, completed: message.time.completed ?? undefined }, finish: message.finish ?? undefined,
         error: message.error ?? undefined, tokens: message.tokens ?? zero(), cost: message.cost ?? 0,
         ...(retainsReasoning(message) ? { retainReasoning: true as const } : {}),

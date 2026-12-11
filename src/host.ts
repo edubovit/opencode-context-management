@@ -1,8 +1,8 @@
 import type { Plugin } from "@opencode/plugin"
-import type { SessionInfo } from "@opencode/client"
+import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import { AGENT, EDIT_AGENT, KEY } from "./config.ts"
 import { AUTO_KEY, strategy } from "./auto-state.ts"
-import type { HelperTrigger, Host } from "./host-contract.ts"
+import type { HelperPurpose, HelperTrigger, Host } from "./host-contract.ts"
 import { Activity } from "./activity.ts"
 import { modelView, sessionView, transcriptView } from "./normalize.ts"
 import { emptyPolicy, hash, historyHash, readPolicy, type Policy } from "./context.ts"
@@ -12,20 +12,38 @@ import { rememberPolicy, revertPolicy } from "./revert.ts"
 
 export type PluginContext = Parameters<Plugin.Plugin["setup"]>[0]
 
+type HelperJob = {
+  owner: string
+  purpose: HelperPurpose
+  trigger: HelperTrigger
+  ready: boolean
+  running: boolean
+  cancelled: boolean
+  removing?: Promise<void>
+  budgetError?: string
+}
+
 export function pluginHost(ctx: PluginContext) {
   const activity = new Activity((sessionID, signal) => ctx.session.wait({ sessionID }, { signal }))
-  const jobs = new Map<string, { owner: string; purpose: "summary" | "edit"; trigger: HelperTrigger; running: boolean; cancelled: boolean; retired?: boolean; removing?: Promise<void>; budgetError?: string }>()
-  const creating = new Set<Promise<string>>()
+  const jobs = new Map<string, HelperJob>()
+  const creating = new Map<Promise<string>, HelperJob>()
   const loading = new Map<string, Promise<SessionInfo>>()
   let closed = false
-  const inherited = async (target: SessionInfo, policy: Policy, seen = new Set<string>()): Promise<Policy> => {
+  const inherited = async (target: SessionInfo, copied: SessionMessageInfo[], policy: Policy, seen = new Set<string>()): Promise<Policy> => {
     if (!target.fork || seen.has(target.id)) throw new Error("Fork ledger does not belong to a verified ancestor")
     seen.add(target.id)
     const source = await ctx.session.get({ sessionID: target.fork.sessionID })
     if (seen.has(source.id)) throw new Error("Fork ledger does not belong to a verified ancestor")
-    const prior = policy.sessionID === source.id ? policy : await inherited(source, policy, seen)
-    const [native, copied] = await Promise.all([ctx.session.context({ sessionID: source.id }), ctx.session.context({ sessionID: target.id })])
+    const native = await ctx.session.context({ sessionID: source.id })
+    const prior = policy.sessionID === source.id ? policy : await inherited(source, native, policy, seen)
     return inheritFork(source, native, target, copied, prior)
+  }
+  const currentForWrite = async (before: SessionInfo, action: string) => {
+    const current = await ctx.session.get({ sessionID: before.id })
+    if (closed) throw new Error(`Context manager unloaded before ${action}`)
+    const identity = (session: SessionInfo) => hash([session.location, session.parentID, session.fork, session.revert, session.metadata?.[KEY]])
+    if (identity(current) !== identity(before)) throw new Error(`Session changed before ${action}; reopen it`)
+    return current
   }
   const loadSession = async (sessionID: string, retry = true): Promise<SessionInfo> => {
     if (closed) throw new Error("Context manager has been unloaded")
@@ -36,22 +54,22 @@ export function pluginHost(ctx: PluginContext) {
     if (value.fork && (!saved || typeof saved !== "object" || !("sessionID" in saved) || saved.sessionID !== value.id)) {
       const owner = saved && typeof saved === "object" && "sessionID" in saved ? saved.sessionID : undefined
       if (saved !== undefined && typeof owner !== "string") throw new Error("Invalid copied fork ledger")
-      let policy = saved === undefined ? emptyPolicy(value.id) : await inherited(value, readPolicy({ id: owner as string, metadata: { [KEY]: saved } }))
-      const current = await ctx.session.get({ sessionID })
-      if (closed) throw new Error("Context manager unloaded before fork initialization")
-      if (hash(current.fork) !== hash(value.fork) || hash(current.metadata?.[KEY]) !== hash(saved) || current.location.directory !== value.location.directory)
-        throw new Error("Fork changed before context initialization; reopen it")
-       const native = await ctx.session.context({ sessionID })
-       const raw = transcriptView(current, native)
-       validateNativePolicy(native, raw, policy)
-       policy = rememberPolicy(raw, policy)
+      const original = typeof owner === "string" ? readPolicy({ id: owner, metadata: { [KEY]: saved } }) : undefined
+      const copied = original ? await ctx.session.context({ sessionID }) : []
+      const mapped = original ? await inherited(value, copied, original) : emptyPolicy(value.id)
+      const native = await ctx.session.context({ sessionID })
+      if (copied.length && hash(native.slice(0, copied.length)) !== hash(copied))
+        throw new Error("Fork history changed before context initialization; reopen it")
+      const current = await currentForWrite(value, "fork initialization")
+      const raw = transcriptView(current, native)
+      validateNativePolicy(native, raw, mapped)
+      const policy = rememberPolicy(raw, mapped)
       const metadata: NonNullable<SessionInfo["metadata"]> = JSON.parse(JSON.stringify({ ...current.metadata, [KEY]: policy, [AUTO_KEY]: { strategy: strategy(sessionView(current)) } }))
       if (closed) throw new Error("Context manager unloaded before fork initialization")
       await ctx.session.update({ sessionID, metadata })
       return { ...current, metadata }
     }
     if (value.parentID && !value.fork && !value.metadata?.context_manager_job) {
-      const saved = value.metadata?.[KEY]
       const owner = saved && typeof saved === "object" && "sessionID" in saved ? saved.sessionID : undefined
       if (saved !== undefined && owner !== value.id) {
         if (typeof owner !== "string") throw new Error("Invalid inherited context-manager state")
@@ -61,10 +79,11 @@ export function pluginHost(ctx: PluginContext) {
         if (!ancestor) throw new Error("Context-manager ledger does not belong to this child or its ancestors")
       }
       if (saved === undefined || owner !== value.id) {
-        const metadata: NonNullable<SessionInfo["metadata"]> = JSON.parse(JSON.stringify({ ...value.metadata, [KEY]: emptyPolicy(value.id), [AUTO_KEY]: { strategy: strategy(sessionView(value)) } }))
+        const current = await currentForWrite(value, "child initialization")
+        const metadata: NonNullable<SessionInfo["metadata"]> = JSON.parse(JSON.stringify({ ...current.metadata, [KEY]: emptyPolicy(value.id), [AUTO_KEY]: { strategy: strategy(sessionView(current)) } }))
         if (closed) throw new Error("Context manager unloaded before child initialization")
         await ctx.session.update({ sessionID, metadata })
-        return { ...value, metadata }
+        return { ...current, metadata }
       }
     }
     if (saved !== undefined) {
@@ -73,11 +92,9 @@ export function pluginHost(ctx: PluginContext) {
       let next = value.revert ? before : revertPolicy(raw, before)
       if ((!next.sources || next.sources.some((source) => source.created === undefined)) && (next.operations.length || next.turnEnds?.length)) next = rememberPolicy(raw, next)
       if (hash(next) !== hash(before)) {
-        const current = await ctx.session.get({ sessionID })
-        if (closed) throw new Error("Context manager unloaded before revert reconciliation")
-        if (hash(current.metadata?.[KEY]) !== hash(saved) || hash(current.revert) !== hash(value.revert) || current.location.directory !== value.location.directory)
-          throw new Error("Session changed before revert reconciliation; reopen it")
+        await currentForWrite(value, "revert reconciliation")
         const native = await ctx.session.context({ sessionID })
+        const current = await currentForWrite(value, "revert reconciliation")
         const currentRaw = transcriptView(current, native)
         const checked = current.revert ? before : revertPolicy(currentRaw, before)
         if (hash(rememberPolicy(currentRaw, checked)) !== hash(next)) throw new Error("History changed before revert reconciliation")
@@ -110,27 +127,47 @@ export function pluginHost(ctx: PluginContext) {
   const removeJob = async (id: string) => {
     const job = jobs.get(id)
     if (!job) throw new Error("Only owned summary helpers can be removed")
-    job.cancelled = job.retired = true
+    job.cancelled = true
+    job.ready = false
     return job.removing ??= ctx.session.remove({ sessionID: id }).then(() => { jobs.delete(id) }).finally(() => { delete job.removing })
   }
-  const removeOwned = (owner: string) => Promise.all([...jobs].filter(([, job]) => job.owner === owner).map(([id]) => removeJob(id)))
-  const createJob: Host["createJob"] = async (purpose = "summary", ownerID, trigger = "auto") => {
-    if (!ownerID) throw new Error("Summary job owner is required")
-    await nativeSession(ownerID)
-    if (closed) throw new Error("Context manager unloaded before creating a helper")
-    const job = await ctx.session.create({
+  const removeOwned = (owner: string) => {
+    for (const job of creating.values()) if (job.owner === owner) job.cancelled = true
+    return Promise.all([...jobs].filter(([, job]) => job.owner === owner).map(([id]) => removeJob(id)))
+  }
+  const checkOwner = async (sessionID: string) => {
+    // Admission needs a fresh read, independent of any earlier in-flight inspection.
+    const owner = await ctx.session.get({ sessionID })
+    if (owner.location.directory !== ctx.location.directory) throw new Error("Session location changed before context maintenance")
+    if (owner.revert) throw new Error("Finish native undo/unrevert before context maintenance")
+  }
+  const createJob = async (job: HelperJob) => {
+    const { purpose, owner } = job
+    const checkCreation = () => {
+      if (closed) throw new Error("Context manager unloaded before creating a helper")
+      if (job.cancelled) throw new Error("Helper creation cancelled")
+    }
+    await checkOwner(owner)
+    checkCreation()
+    const { id } = await ctx.session.create({
       title: purpose === "edit" ? "Context manager summary edit" : "Context manager summary job",
       agent: purpose === "edit" ? EDIT_AGENT : AGENT,
       metadata: { context_manager_job: true, context_manager_edit: purpose === "edit" },
       permissions: [{ action: "*", resource: "*", effect: "deny" }],
     })
-    jobs.set(job.id, { owner: ownerID, purpose, trigger, running: false, cancelled: false })
+    jobs.set(id, job)
     try {
-      await nativeSession(ownerID)
-      if (closed || !jobs.has(job.id) || jobs.get(job.id)?.retired) throw new Error("Helper creation cancelled")
-      return job.id
+      checkCreation()
+      // OpenCode 2.5.1 can use the latest unarchived root's model as the default across projects.
+      await ctx.session.update({ sessionID: id, archived: true })
+      checkCreation()
+      await checkOwner(owner)
+      checkCreation()
+      if (!jobs.has(id)) throw new Error("Helper creation cancelled")
+      job.ready = true
+      return id
     } catch (error) {
-      if (jobs.has(job.id)) await removeJob(job.id)
+      if (jobs.has(id)) await removeJob(id)
       throw error
     }
   }
@@ -166,30 +203,38 @@ export function pluginHost(ctx: PluginContext) {
       guard?.()
       await ctx.session.update({ sessionID: id, metadata: next })
     },
-    createJob: async (...args) => {
-      const pending = createJob(...args)
-      creating.add(pending)
+    createJob: async (purpose = "summary", ownerID, trigger = "auto") => {
+      if (!ownerID) throw new Error("Summary job owner is required")
+      if (closed) throw new Error("Context manager has been unloaded")
+      const job = { owner: ownerID, purpose, trigger, ready: false, running: false, cancelled: false }
+      const pending = createJob(job)
+      creating.set(pending, job)
       try { return await pending } finally { creating.delete(pending) }
     },
     generate: async (id, choice, text, purpose = "summary") => {
       const job = jobs.get(id)
-      if (closed || !job || job.retired || job.purpose !== purpose) throw new Error("Summary helper is not owned by this plugin generation")
+      if (closed || !job?.ready || job.purpose !== purpose) throw new Error("Summary helper is not owned by this plugin generation")
       if (job.running) throw new Error("Summary helper already has a pending request")
       job.running = true
       job.cancelled = false
       job.budgetError = undefined
+      const cancelled = () => closed || jobs.get(id) !== job || job.cancelled
       try {
-        await nativeSession(id)
+        const helper = await nativeSession(id)
+        if (cancelled()) throw new Error("Summary cancelled")
+        if (helper.time.archived === undefined) throw new Error("Summary helper is no longer archived")
         await ctx.session.switchModel({ sessionID: id, model: { providerID: choice.providerID, id: choice.modelID, variant: choice.variant ?? "default" } })
-        if (closed || !jobs.has(id) || job.cancelled) throw new Error("Summary cancelled")
+        if (cancelled()) throw new Error("Summary cancelled")
+        await checkOwner(job.owner)
+        if (cancelled()) throw new Error("Summary cancelled")
         const admitted = await ctx.session.prompt({ sessionID: id, text })
-        if (closed || !jobs.has(id) || job.cancelled) await ctx.session.interrupt({ sessionID: id, resume: false })
+        if (cancelled()) await ctx.session.interrupt({ sessionID: id, resume: false })
         await ctx.session.wait({ sessionID: id })
-        if (closed || !jobs.has(id) || job.cancelled) throw new Error("Summary cancelled")
+        if (cancelled()) throw new Error("Summary cancelled")
         if (job.budgetError) throw new Error(job.budgetError)
         const current = await nativeSession(id)
         const messages = await ctx.session.context({ sessionID: id })
-        if (closed || !jobs.has(id) || job.cancelled) throw new Error("Summary cancelled")
+        if (cancelled()) throw new Error("Summary cancelled")
         const start = messages.findIndex((message) => message.id === admitted.id && message.type === "user")
         if (start < 0) throw new Error("Summary input was not delivered")
         const response = messages.slice(start + 1)
@@ -215,9 +260,12 @@ export function pluginHost(ctx: PluginContext) {
     host, nativeSession,
     owns: (id: string, owner: string, forRemoval = false) => {
       const job = jobs.get(id)
-      return job?.owner === owner && (forRemoval || !job.retired)
+      return job?.owner === owner && (forRemoval || job.ready)
     },
-    manualJob: (id: string) => jobs.get(id)?.trigger === "manual" && !jobs.get(id)?.retired,
+    manualJob: (id: string) => {
+      const job = jobs.get(id)
+      return job?.trigger === "manual" && job.ready
+    },
     budgetFailure: (id: string, message: string) => { const job = jobs.get(id); if (job) job.budgetError = message },
     moved: removeOwned,
     deleted: async (id: string) => {
@@ -227,7 +275,7 @@ export function pluginHost(ctx: PluginContext) {
     close: async () => {
       closed = true
       activity.close()
-      await Promise.allSettled([...loading.values(), ...creating])
+      await Promise.allSettled([...loading.values(), ...creating.keys()])
       const results = await Promise.allSettled([...jobs.keys()].map(removeJob))
       if (results.some((result) => result.status === "rejected")) throw new Error("Some owned helpers could not be removed during plugin cleanup")
     },

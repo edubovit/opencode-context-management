@@ -6,6 +6,7 @@ import { pluginHost } from "../src/host.ts"
 import { activeMessages, append, emptyPolicy, hash, operation, project, readPolicy, splitAfter, type Policy } from "../src/context.ts"
 import { transcriptView } from "../src/normalize.ts"
 import { projectRequest } from "../src/projection.ts"
+import { rememberPolicy } from "../src/revert.ts"
 import { KEY } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { nativeFixture } from "./native-fixtures.ts"
@@ -220,6 +221,115 @@ test("fork payload drift fails closed instead of rebasing onto unrelated history
   await assert.rejects(f.adapter.host.session(fork.info.id), /fork|Fork/)
   assert.equal(hash(f.mock.sessions.get(fork.info.id)), before)
   await f.adapter.close()
+})
+
+test("a partial fork can retire all copied instruction notices only across an unreplayable legacy update", async t => {
+  const f = setup()
+  t.after(() => f.adapter.close())
+  const notice = (id: string, created: number, legacy = false): SessionMessageInfo => ({
+    id, type: "system", text: id, time: { created }, description: "Instructions updated: api/fork",
+    metadata: { notice: "instructions", instructionSources: ["api/fork"], ...(!legacy && { instructionDelta: { "api/fork": hash(id) } }) },
+  })
+  const first = notice("msg_legacy", 10, true)
+  const second = notice("msg_current", 20)
+  const last = notice("msg_later", 30)
+  f.source.native.splice(f.source.native.findIndex(m => m.id === "msg_u1"), 0, first)
+  f.source.native.splice(f.source.native.findIndex(m => m.id === "msg_u2"), 0, second)
+  f.source.native.push(last)
+  f.save({ ...operation("brief", [f.blocks()[1]]), summary: "AFTER_LEGACY_NOTICE" })
+  const partial = (id: string, omitted: string[]) => {
+    const fork = f.fork(id, undefined, "msg_u2")
+    for (const sourceID of omitted) fork.messages.splice(fork.messages.findIndex(m => m.id === fork.ids.get(sourceID)), 1)
+    return fork
+  }
+  const all = [first.id, second.id]
+  for (const fork of [partial("ses_exact", []), partial("ses_retired", all)]) {
+    const saved = readPolicy(await f.adapter.host.session(fork.info.id))
+    assert.equal(saved.operations[0].summary, "AFTER_LEGACY_NOTICE")
+    assert.deepEqual(saved.operations[0].sourceIDs, [fork.ids.get("msg_u1"), fork.ids.get("msg_a1")])
+  }
+  const reject = async (fork: ReturnType<typeof partial>) => {
+    const before = hash(fork.info)
+    await assert.rejects(f.adapter.host.session(fork.info.id), /Fork history differs/)
+    assert.equal(hash(fork.info), before)
+  }
+  await reject(partial("ses_one_omitted", [first.id]))
+  await reject(partial("ses_other_omitted", [second.id]))
+  await reject(partial("ses_ordinary_system_omitted", [...all, "msg_system"]))
+  const changed = partial("ses_notice_changed", [])
+  changed.messages.at(-1)!.metadata = { notice: "instructions" }
+  await reject(changed)
+  const shifted = partial("ses_payload_changed", all)
+  shifted.messages.at(-1)!.time.created++
+  await reject(shifted)
+  const fake = partial("ses_notice_replaced", [first.id])
+  fake.messages.at(-1)!.metadata = { notice: "other" }
+  await reject(fake)
+  const full = f.fork("ses_through")
+  full.messages.splice(full.messages.findIndex(m => m.id === full.ids.get(first.id)), 1)
+  await reject(full)
+  last.time.created = 1001
+  await reject(partial("ses_updated_after_fork", all))
+  last.time.created = 30
+  first.metadata!.instructionDelta = { "api/fork": hash(first.id) }
+  await reject(partial("ses_modern_only", all))
+  delete first.metadata!.instructionDelta
+  f.source.native.pop()
+  await reject(partial("ses_no_later_update", all))
+})
+
+test("an immediate fork after a committed revert inherits and restores the verified surviving layers without writing its parent", async t => {
+  const f = setup()
+  t.after(() => f.adapter.close())
+  f.save({ ...operation("tool-prune-all", f.blocks()), pruneReason: true })
+  f.save({ ...operation("brief", [f.blocks()[0]]), summary: "KEPT_SUMMARY" })
+  f.save({ ...operation("compact", f.blocks()), summary: "REMOVED_SUFFIX" })
+  f.source.session.metadata![KEY] = rememberPolicy(transcriptView(f.source.session, f.source.native), f.policy)
+  f.source.native.splice(f.source.native.findIndex(message => message.id === "msg_u2"))
+  const parent = hash(f.source)
+  for (const before of [undefined, "msg_u1"]) {
+    const fork = f.fork(`ses_reverted_${before ?? "full"}`, undefined, before)
+    const session = await f.adapter.host.session(fork.info.id)
+    const raw = await f.adapter.host.messages(session.id)
+    let policy = readPolicy(session)
+    const blocks = () => project(activeMessages(raw), policy)
+    assert.deepEqual(blocks().map(block => block.kind), before ? ["brief"] : ["brief", "turn"])
+    assert.equal(policy.operations.find(op => op.mode === "brief")?.summary, "KEPT_SUMMARY")
+    assert.doesNotMatch(JSON.stringify(policy), /REMOVED_SUFFIX|msg_u2/)
+    assert.deepEqual(policy.sources?.map(source => source.id), activeMessages(raw).map(message => message.info.id))
+    policy = append(policy, operation("expand", [blocks()[0]]))
+    assert.ok(blocks().every(block => block.allToolsPruned && block.reasonPruned))
+    policy = append(policy, operation("expand", blocks()))
+    const incoming = f.source.canonical.slice(0, f.source.canonical.findIndex(m => m.id === (before ?? "msg_u2")))
+      .map(m => m.id ? Message.make({ ...m, id: fork.ids.get(m.id) }) : m)
+    assert.deepEqual(projectRequest(fork.messages, raw, incoming, policy), incoming)
+    await f.adapter.host.update(session.id, { ...session.metadata, [KEY]: policy })
+    assert.equal(hash(f.source), parent)
+  }
+})
+
+test("a committed revert cannot authorize a fork with missing proof, changed survivors, an interior hole or copy drift", async t => {
+  const f = setup()
+  t.after(() => f.adapter.close())
+  f.save({ ...operation("brief", f.blocks()), summary: "CROSSING" })
+  const saved = rememberPolicy(transcriptView(f.source.session, f.source.native), f.policy)
+  f.source.native.splice(f.source.native.findIndex(m => m.id === "msg_u2"))
+  for (const problem of ["no_manifest", "incomplete", "untimed", "copy", "changed", "hole"]) {
+    const policy = structuredClone(saved)
+    if (problem === "no_manifest") delete policy.sources
+    if (problem === "incomplete") policy.sources!.pop()
+    if (problem === "untimed") delete policy.sources![0].created
+    f.source.session.metadata![KEY] = policy
+    const retained = structuredClone(f.source.native)
+    if (problem === "changed") retained[0].time.created++
+    if (problem === "hole") retained.splice(retained.findIndex(m => m.id === "msg_a0"), 1)
+    f.mock.messages.set(f.source.session.id, retained)
+    const fork = f.fork(`ses_${problem}`)
+    if (problem === "copy") fork.messages[0].time.created++
+    const before = hash([f.source.session, fork.info])
+    await assert.rejects(f.adapter.host.session(fork.info.id), /provenance|manifest|timestamps|Fork history|prefix/i)
+    assert.equal(hash([f.source.session, fork.info]), before)
+  }
 })
 
 test("the native fork hook finishes initialization before the caller can remove the source", async t => {

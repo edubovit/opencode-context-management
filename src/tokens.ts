@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
+import type { Media } from "@opencode/ai"
 import type { Model } from "./model.ts"
 
-export const TOKENIZER_ID = "gpt-tokenizer@4.1.0" as const
-export const TOKENIZER_LIBRARIES = ["gpt-tokenizer@4.0.0", TOKENIZER_ID] as const
+export const TOKENIZER_ID = "gpt-tokenizer@4.1.2" as const
+export const TOKENIZER_LIBRARIES = ["gpt-tokenizer@4.0.0", "gpt-tokenizer@4.1.0", TOKENIZER_ID] as const
 export type TokenizerLibrary = typeof TOKENIZER_LIBRARIES[number]
+const packages: Record<TokenizerLibrary, string> = {
+  "gpt-tokenizer@4.0.0": "gpt-tokenizer-legacy",
+  "gpt-tokenizer@4.1.0": "gpt-tokenizer-410",
+  [TOKENIZER_ID]: "gpt-tokenizer",
+}
 export const ENCODINGS = ["o200k_base", "cl100k_base"] as const
 export type Encoding = typeof ENCODINGS[number]
 export type TokenBasis = {
@@ -34,8 +40,7 @@ function codec(encoding: Encoding, library: TokenizerLibrary) {
   const key = `${library}:${encoding}`
   let value = codecs.get(key)
   if (!value) {
-    const name = library === TOKENIZER_ID ? "gpt-tokenizer" : "gpt-tokenizer-legacy"
-    value = require(`${name}/encoding/${encoding}`) as Codec
+    value = require(`${packages[library]}/encoding/${encoding}`) as Codec
     value.setMergeCacheSize(4096)
     codecs.set(key, value)
   }
@@ -92,6 +97,21 @@ export function tokenLabel(basis: TokenBasis) {
   return `${basis.providerID && basis.modelID ? `${basis.providerID}/${basis.modelID} · ` : ""}${basis.encoding} · ${basis.source} · local estimate`
 }
 
-export function mediaTokens(mime: string) {
-  return mime.startsWith("image/") ? 1500 : mime === "application/pdf" ? 2000 : 0
+function base64Length(source: Media.Source | string) {
+  if (typeof source === "string") {
+    const header = /^data:[^,]*;base64,/i.exec(source)
+    return header ? source.length - header[0].length : 0
+  }
+  if (source.type === "bytes") return 4 * Math.ceil(source.data.byteLength / 3)
+  return source.type === "base64" ? source.data.length : 0
+}
+
+// Approximate inline clips by encoded payload size, using OpenCode's media allowances.
+export function mediaTokens(mime: string, source: Media.Source | string) {
+  const type = mime.split(";", 1)[0].trim().toLowerCase()
+  if (type.startsWith("image/")) return 1500
+  if (type === "application/pdf") return 2000
+  if (type.startsWith("audio/")) return Math.ceil(base64Length(source) / 650)
+  if (type.startsWith("video/")) return Math.max(1500, Math.ceil(base64Length(source) / 500))
+  return 0
 }

@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-manager",
-  "version": "4.8.2",
+  "version": "4.8.3",
   "private": true,
   "type": "module",
   "engines": { "opencode": ">=2.4.3 <3", "node": ">=22" },
@@ -22,24 +22,28 @@
     "solid-js": ">=1.9.17 <2"
   },
   "overrides": {
-    "@opencode/util@2.4.3": { "cross-spawn": "7.1.2" }
+    "@opencode/util@2.5.1": {
+      "glob@13": "14.0.9",
+      "minimatch@10": "11.0.12"
+    }
   },
   "dependencies": {
     "effect": "4.1.0",
-    "gpt-tokenizer": "4.1.0",
+    "gpt-tokenizer": "4.1.2",
+    "gpt-tokenizer-410": "npm:gpt-tokenizer@4.1.0",
     "gpt-tokenizer-legacy": "npm:gpt-tokenizer@4.0.0",
-    "@opencode/ai": "2.4.3",
-    "@opencode/client": "2.4.3",
-    "@opencode/plugin": "2.4.3",
+    "@opencode/ai": "2.5.1",
+    "@opencode/client": "2.5.1",
+    "@opencode/plugin": "2.5.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@lydell/node-pty": "1.2.0-beta.18",
     "@xterm/headless": "6.0.0",
-    "@opencode/theme": "2.4.3",
-    "@opentui/core": "0.9.9",
-    "@opentui/solid": "0.9.9",
-    "@types/node": "26.6.6",
+    "@opencode/theme": "2.5.1",
+    "@opentui/core": "0.9.13",
+    "@opentui/solid": "0.9.13",
+    "@types/node": "26.6.12",
     "bun": "1.4.5",
     "solid-js": "1.9.20",
     "tsx": "4.23.15",
