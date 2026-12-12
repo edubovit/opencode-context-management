@@ -39,7 +39,10 @@ const operation = z.object({
   if (op.deletedIDs && op.mode !== "expand") reject("Deletion restoration targets require expansion")
   if (op.mode === "delete" && (op.summary || op.summaryIDs || op.targetID)) reject("Deletion cannot include summary content or targets")
   if (op.pruneTargets && op.mode !== "expand") reject("Pruning restoration targets require expansion")
-  if (op.pruneTargets?.some((target) => target.sourceIDs.some((id) => !op.sourceIDs.includes(id)))) reject("Pruning restoration target is outside the selected range")
+  if (op.pruneTargets) {
+    const sources = new Set(op.sourceIDs)
+    if (op.pruneTargets.some(target => target.sourceIDs.some(id => !sources.has(id)))) reject("Pruning restoration target is outside the selected range")
+  }
   if (op.checkpoint && op.mode !== "compact") reject("Invalid last-resort checkpoint")
   if (op.mode === "partition") {
     if (!op.cuts) reject("Missing structural partition cuts")
@@ -47,7 +50,7 @@ const operation = z.object({
       reject("Structural partitions cannot change content or restoration layers")
     let previous = -1
     for (const cut of op.cuts ?? []) {
-      const index = op.sourceIDs.indexOf(cut)
+      const index = op.sourceIDs.indexOf(cut, previous + 1)
       if (index <= previous || index >= op.sourceIDs.length - 1) reject("Partition cuts must be ordered internal source endpoints")
       previous = index
     }
@@ -79,7 +82,7 @@ export function readPolicy(session: Pick<Session, "id" | "metadata">): Policy {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid context-manager state")
   if (!("sessionID" in value) || value.sessionID !== session.id)
     throw new Error("Context-manager ledger belongs to another session or has no owner; original data is preserved")
-  if (!("version" in value) || ![7, 8, 9, 10, 11, 12, 13, POLICY_VERSION].includes(Number(value.version)) || typeof value.version !== "number")
+  if (!("version" in value) || typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 7 || value.version > POLICY_VERSION)
     throw new Error("Unsupported context-manager ledger; only V2 formats 7–14 are supported. Original data is preserved.")
   if (value.version === POLICY_VERSION) return policySchema.parse(value)
   if ("subturnOrigins" in value) throw new Error("Subturn provenance requires ledger format 14; original data is preserved")

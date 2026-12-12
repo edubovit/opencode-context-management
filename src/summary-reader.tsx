@@ -15,12 +15,17 @@ export function SummaryReader(props: {
 }) {
   const [mode, setMode] = createSignal<"read" | "edit" | "request">("read")
   const [busy, setBusy] = createSignal(false)
-  const [notice, setNotice] = createSignal("Read-only. Model changes are reviewed before application.")
+  const [notice, setNotice] = createSignal("Press e to edit or r to request a revision. Review the proposal before saving.")
   const [help, setHelp] = createSignal(false)
   const [epoch, setEpoch] = createSignal(0)
   const [buffer, setBuffer] = createSignal("")
   const [instruction, setInstruction] = createSignal("")
   const text = () => { epoch(); return props.editor.text }
+  const modelLabel = () => {
+    const model = props.choice()
+    if (model) return `${model.providerID}/${model.modelID} · ${model.variant ?? "default"}`
+    return props.readOnly ? "No model selected" : "Choose a model with m"
+  }
   let scroll: ScrollBoxRenderable | undefined
   let textarea: TextareaRenderable | undefined
   let request: TextareaRenderable | undefined
@@ -36,7 +41,7 @@ export function SummaryReader(props: {
     setEpoch((value) => value + 1)
     setMode("read")
     scroll?.scrollTo(0)
-    setNotice(warning ?? "Summary updated. The editing dialogue was disposed. Saved changes have no Undo.")
+    setNotice(warning ?? "Summary updated. The edit conversation is closed. Saved revisions cannot be undone.")
   }
   useKeyboard((key) => {
     if (key.defaultPrevented || inputBlocked(props.api) || props.modalOpen()) return
@@ -88,7 +93,7 @@ export function SummaryReader(props: {
     if (key.ctrl || key.meta) return
     const actions: Record<string, () => void> = {
       e: () => { setBuffer(text()); setMode("edit"); setNotice("Manual editing. Ctrl+S saves; Esc cancels.") },
-      r: () => { setMode("request"); setNotice("Only the summary and this editing dialogue are sent. The response will be reviewed before applying.") },
+      r: () => { setMode("request"); setNotice("The model sees only the summary and this edit conversation. You choose whether to apply its proposal.") },
       m: () => props.pick("model"), t: () => props.pick("effort"), "?": () => setHelp(true),
     }
     if (actions[key.name]) { key.preventDefault(); actions[key.name]() }
@@ -104,7 +109,7 @@ export function SummaryReader(props: {
     ]
   return <box width="100%" height="100%" flexDirection="column" overflow="hidden" padding={1}>
     <text height={1} wrapMode="none" truncate fg={props.api.theme.text.base}>Summary reader · SUMMARY · {mode() === "read" ? "READ-ONLY" : mode().toUpperCase()}{busy() ? " · WORKING" : ""}</text>
-    <text height={1} wrapMode="none" truncate>{`≈${tokenCount(text(), props.editor.view.tokenizer.encoding, props.editor.view.tokenizer.library)} tokens · ${props.editor.draft === undefined ? "Applied summary" : "Proposed edit (not applied)"} · ${props.choice()?.providerID}/${props.choice()?.modelID} · ${props.choice()?.variant ?? "default"}`}</text>
+    <text height={1} wrapMode="none" truncate>{`≈${tokenCount(text(), props.editor.view.tokenizer.encoding, props.editor.view.tokenizer.library)} tokens · ${props.editor.draft === undefined ? "Applied summary" : "Proposed edit (not applied)"} · ${modelLabel()}`}</text>
     <text height={2} width="100%" overflow="hidden">{props.readOnly ? "Read-only snapshot. Editing and model requests are disabled." : notice()}</text>
     <box id="cm-summary-header-rule" width="100%" height={1} flexShrink={0} border={["top"]} borderStyle="single" borderColor={props.api.theme.border.base} />
     <Show when={help()} fallback={

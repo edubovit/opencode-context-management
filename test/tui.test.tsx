@@ -8,14 +8,17 @@ import { testRender } from "@opentui/solid"
 import { createSignal } from "solid-js"
 import { KeyCodes } from "@opentui/core/testing"
 import { RGBA, type BoxRenderable, type ScrollBoxRenderable, type SelectRenderable, type TextRenderable } from "@opentui/core"
+import type { OpenCodeClient } from "@opencode/client"
 import type { InspectorUI } from "../src/ui.ts"
 import { themeFixture } from "./theme-fixture.ts"
 import { Inspector } from "../src/inspector.tsx"
+import { InspectorRoute } from "../src/inspector-route.tsx"
+import type { remoteHost } from "../src/control.ts"
 import { watchSuspensions } from "../src/tui.tsx"
 import { Controller } from "../src/controller.ts"
 import { Storage } from "../src/storage.ts"
 import type { RuntimeCapture } from "../src/storage.ts"
-import { KEY, settings } from "../src/config.ts"
+import { KEY, settings, VERSION } from "../src/config.ts"
 import { append, emptyPolicy, operation, readPolicy, replacementTokens, select, turns } from "../src/context.ts"
 import { fixtureHost, messages, pruneRule } from "./fixtures.ts"
 import { distribution } from "../src/metrics.ts"
@@ -26,11 +29,26 @@ import { nativeFixture } from "./native-fixtures.ts"
 import { sessionView, transcriptView } from "../src/normalize.ts"
 import { validateNativePolicy } from "../src/projection.ts"
 import { deferred } from "./async.ts"
-import { ChildList } from "../src/subagents.tsx"
-import { VERSION } from "../src/config.ts"
+import { ChildList, Subagents } from "../src/subagents.tsx"
 import { tokenBasis, tokenCount } from "../src/tokens.ts"
 
-async function setup(t: { after(fn: () => Promise<void>): void }, width = 140, height = 40, prepare?: (fixture: ReturnType<typeof fixtureHost>) => void, options: unknown = {}, runtime?: RuntimeCapture) {
+function controls(screen: Awaited<ReturnType<typeof testRender>>) {
+  const frame = () => screen.captureCharFrame()
+  const find = (id: string) => screen.renderer.root.findDescendantById(id)
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 150; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      await screen.renderOnce()
+      if (check()) return
+    }
+    assert.fail(frame())
+  }
+  const key: typeof screen.mockInput.pressKey = (name, modifiers) => screen.mockInput.pressKey(
+    name === "return" ? KeyCodes.RETURN : name === "pageup" ? "\u001b[5~" : name === "pagedown" ? "\u001b[6~" : name, modifiers)
+  return { frame, find, until, key, type: screen.mockInput.typeText, esc: screen.mockInput.pressEscape }
+}
+
+async function renderInspector(t: { after(fn: () => Promise<void>): void }, width = 140, height = 40, prepare?: (fixture: ReturnType<typeof fixtureHost>) => void, options: unknown = {}, runtime?: RuntimeCapture) {
   const dir = await mkdtemp(path.join(tmpdir(), "cm-tui-"))
   const fixture = fixtureHost()
   prepare?.(fixture)
@@ -47,28 +65,37 @@ async function setup(t: { after(fn: () => Promise<void>): void }, width = 140, h
     ui: { toast: { show: () => {} }, router: { navigate: (route: { type: string }) => { navigations.push(route.type) } } },
   } as unknown as InspectorUI
   const screen = await testRender(() => <Inspector api={api} controller={controller} sessionID={data.session.id} />, { width, height })
-  t.after(async () => { screen.renderer.destroy(); await controller.dispose(); await rm(dir, { recursive: true, force: true }) })
-  const frame = () => screen.captureCharFrame()
-  const until = async (check: () => boolean) => {
-    for (let i = 0; i < 150; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-      await screen.renderOnce()
-      if (check()) return
-    }
-    assert.fail(frame())
-  }
-  const key: typeof screen.mockInput.pressKey = (name, modifiers) => screen.mockInput.pressKey(
-    name === "return" ? KeyCodes.RETURN : name === "pageup" ? "\u001b[5~" : name === "pagedown" ? "\u001b[6~" : name, modifiers)
-  const compact = async (index: number) => {
-    await screen.mockInput.typeText("c")
-    await until(() => !!screen.renderer.root.findDescendantById("cm-compaction-config"))
+  t.after(async () => {
+    if (!screen.renderer.isDestroyed) screen.renderer.destroy()
+    await controller.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const input = controls(screen)
+  const { key, find, until } = input
+  const title = (index: number) => (find(`cm-range-title-${index}`) as TextRenderable).plainText
+  const modeAt = (index: number) => {
     key(KeyCodes.HOME)
     for (let n = 0; n < index; n++) key(KeyCodes.ARROW_DOWN)
-    const modes = screen.renderer.root.findDescendantById("cm-compaction-modes") as SelectRenderable
+  }
+  const compact = async (index: number) => {
+    await screen.mockInput.typeText("c")
+    await until(() => !!find("cm-compaction-config"))
+    modeAt(index)
+    const modes = find("cm-compaction-modes") as SelectRenderable
     if (!modes.options[index].name.startsWith("[+]")) await screen.mockInput.typeText(" ")
     key("return")
   }
-  return { ...fixture, controller, screen, frame, until, navigations, compact, setTheme, setInputMode: (mode: string) => { inputMode = mode }, type: screen.mockInput.typeText, key, esc: screen.mockInput.pressEscape }
+  return {
+    ...fixture, ...input, controller, screen, title, navigations, compact, modeAt, setTheme,
+    setInputMode: (mode: string) => { inputMode = mode },
+  }
+}
+
+async function setup(...args: Parameters<typeof renderInspector>) {
+  const view = await renderInspector(...args)
+  const ready = view.host.readOnly ? "Read-only · refreshes" : "Ready."
+  await view.until(() => view.frame().includes(ready))
+  return view
 }
 
 const subturnOptions = { subturns: { minTokens: 100, minSplitTokens: 500 } }
@@ -81,7 +108,6 @@ function subturnFixture({ data }: ReturnType<typeof fixtureHost>) {
 
 for (const width of [80, 60]) test(`subturn count entry validates, owns shortcuts and cancels without writing at ${width} columns`, async t => {
   const view = await setup(t, width, 24, subturnFixture, subturnOptions)
-  await view.until(() => view.frame().includes("Ready."))
   const original = JSON.stringify(view.data.session.metadata)
   await view.type("  ")
   await view.compact(9)
@@ -114,7 +140,6 @@ for (const width of [80, 60]) test(`subturn count entry validates, owns shortcut
 
 for (const width of [80, 60]) test(`subturn split reports a reduced count and merge keeps anchored selection at ${width} columns`, async t => {
   const view = await setup(t, width, 30, subturnFixture, subturnOptions)
-  await view.until(() => view.frame().includes("Ready."))
   const before = await view.controller.load()
   const original = JSON.stringify(view.data.messages)
   await view.type("  ")
@@ -131,14 +156,13 @@ for (const width of [80, 60]) test(`subturn split reports a reduced count and me
   await view.until(() => view.frame().includes("Split into 3 subturns; requested 4"))
   assert.match(view.frame(), /Count reduced/)
   assert.match(view.frame(), /Selected \(1\)/)
-  const title = (index: number) => (view.screen.renderer.root.findDescendantById(`cm-range-title-${index}`) as TextRenderable).plainText
-  for (let index = 0; index < 3; index++) assert.match(title(index), new RegExp(`Turn 1\\.${index + 1}`))
+  for (let index = 0; index < 3; index++) assert.match(view.title(index), new RegExp(`Turn 1\\.${index + 1}`))
   for (const index of [1, 2]) {
     const preview = (view.screen.renderer.root.findDescendantById(`cm-range-preview-text-${index}`) as TextRenderable).plainText
     assert.doesNotMatch(preview, /Native checkpoint/, "Explicit subturn previews must not imply a native checkpoint")
     assert.match(preview, /Tool continuation/)
   }
-  assert.match(title(3), /Turn 2 ·/)
+  assert.match(view.title(3), /Turn 2 ·/)
   view.key("return")
   await view.until(() => view.frame().includes("Turn reader · Turn 1.1"))
   view.esc()
@@ -156,7 +180,6 @@ for (const width of [80, 60]) test(`subturn split reports a reduced count and me
 
 for (const width of [80, 60]) test(`subturn actions reject multi-turn selections and cross-origin merges at ${width} columns`, async t => {
   const view = await setup(t, width, 30, subturnFixture, subturnOptions)
-  await view.until(() => view.frame().includes("Ready."))
   await view.type(" ")
   view.key(KeyCodes.ARROW_DOWN)
   await view.type(" ")
@@ -185,7 +208,6 @@ for (const width of [80, 60]) test(`subturn actions reject multi-turn selections
 for (const width of [80, 60]) test(`subturn mutations stay single-flight and preserve summary/deletion numbering at ${width} columns`, async t => {
   const gate = deferred<void>()
   const view = await setup(t, width, 30, subturnFixture, subturnOptions)
-  await view.until(() => view.frame().includes("Ready."))
   let writes = 0
   const update = view.host.update
   view.host.update = async (...args) => { writes++; await gate.promise; await update(...args) }
@@ -211,10 +233,9 @@ for (const width of [80, 60]) test(`subturn mutations stay single-flight and pre
   await view.controller.deleteRanges([split.blocks[1].sourceIDs])
   await view.type("f")
   await view.until(() => view.frame().includes("DELETED"))
-  const title = (index: number) => (view.screen.renderer.root.findDescendantById(`cm-range-title-${index}`) as TextRenderable).plainText
-  assert.match(title(0), /Turn 1\.1 · SUMMARY/)
-  assert.match(title(1), /Turn 1\.2 · DELETED/)
-  assert.match(title(2), /Turn 1\.3/)
+  assert.match(view.title(0), /Turn 1\.1 · SUMMARY/)
+  assert.match(view.title(1), /Turn 1\.2 · DELETED/)
+  assert.match(view.title(2), /Turn 1\.3/)
   assert.equal(view.data.jobs, 0)
 })
 
@@ -229,7 +250,6 @@ for (const width of [80, 60]) test(`subagent observer refreshes during AUTO and 
     host.update = async () => { writes++; throw new Error("Observer must not write") }
     host.auto = { state: async () => ({ strategy: "AUTO_PER_TURN", ...(phase ? { pause: { id: "held", phase: "auto", userID: blocks.at(-1)!.sourceIDs[0], tokens: 10000, threshold: 9000, inputLimit: 29000, derived: false, message: "Compacting earlier turn" } } : {}) }), command: async () => { throw new Error("Observer must not command") }, commit: async () => { throw new Error("Observer must not commit") } }
   })
-  await view.until(() => view.frame().includes("Read-only · refreshes"))
   assert.match(view.frame(), /READ-ONLY/)
   assert.match(view.frame(), /Running \/ busy/)
   const original = JSON.stringify(view.data.session.metadata)
@@ -262,50 +282,151 @@ for (const width of [80, 60]) test(`subagent observer refreshes during AUTO and 
   assert.equal(writes, 0)
 })
 
+const child = (id: string) => ({ id, title: id, agent: "worker", model: "fixture/model", status: "Running / busy" })
+
+test("the writable route tracks its remote and returns to the original session", async () => {
+  const { data } = fixtureHost()
+  let inspections = 0
+  const remotes = new Set<ReturnType<typeof remoteHost>>()
+  const destinations: unknown[] = []
+  const api = {
+    theme: themeFixture(), keymap: { mode: { current: () => "base", push: () => () => {} } },
+    ui: { router: { navigate: (route: unknown) => destinations.push(route) } },
+  } as unknown as InspectorUI
+  const client = {
+    session: { get: async () => ({ location: { directory: "/fixture" } }) },
+    rpc: () => ({
+      inspect: async () => {
+        inspections++
+        return {
+          version: VERSION, settings: settings(), session: data.session, messages: data.messages,
+          models: [data.model], auto: { strategy: "AUTO_PER_TURN" },
+        }
+      },
+    }),
+  } as unknown as OpenCodeClient
+  const screen = await testRender(() => <InspectorRoute api={api} client={client} sessionID={data.session.id} remotes={remotes} />, { width: 100, height: 24 })
+  const { frame, key, esc, until } = controls(screen)
+  try {
+    await until(() => frame().includes("Ready."))
+    assert.equal(inspections, 1, "The handshake already includes a complete initial snapshot")
+    assert.equal(remotes.size, 1)
+    assert.match(frame(), /Summary  test\/model/)
+    key("f")
+    await until(() => inspections === 2 && frame().includes("Ready."))
+    esc()
+    await until(() => destinations.length === 1)
+    assert.deepEqual(destinations, [{ type: "session", sessionID: data.session.id }])
+  } finally { screen.renderer.destroy() }
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(remotes.size, 0)
+})
+
+test("the observer retries failed loads only on f and ignores replies after going back", async t => {
+  let loads = 0
+  const gate = deferred()
+  const api = { theme: themeFixture(), keymap: { mode: { current: () => "base", push: () => () => {} } } } as unknown as InspectorUI
+  const client = {
+    session: { get: async () => ({ location: { directory: "/fixture" } }) },
+    rpc: () => ({
+      children: async () => ({ version: VERSION, title: "Parent task", items: [child("first-child")] }),
+      observe: async () => {
+        if (++loads === 1) throw new Error("Observation failed")
+        await gate.promise
+        throw new Error("Late failure")
+      },
+    }),
+  } as unknown as OpenCodeClient
+  const screen = await testRender(() => <Subagents api={api} client={client} sessionID="parent" />, { width: 80, height: 24 })
+  t.after(() => screen.renderer.destroy())
+  const { frame, key, type, esc, until } = controls(screen)
+  await until(() => frame().includes("first-child"))
+  key("return")
+  await until(() => frame().includes("Observation failed"))
+  try {
+    key("f", { ctrl: true })
+    await screen.renderOnce()
+    assert.equal(loads, 1)
+    await type("ff")
+    await until(() => loads === 2)
+    esc()
+    await until(() => frame().includes("first-child"))
+  } finally { gate.resolve() }
+  await screen.renderOnce()
+  assert.match(frame(), /first-child/)
+  assert.doesNotMatch(frame(), /Late failure/)
+  assert.equal(loads, 2)
+})
+
 test("subagent browser pages, refreshes selection, drills down and respects native dialogs", async t => {
   let inputMode = "context-manager", page = 0, opened = "", descended = "", backed = false
   const api = { theme: themeFixture(), keymap: { mode: { current: () => inputMode, push: () => () => {} } } } as unknown as InspectorUI
-  const item = (id: string) => ({ id, title: id, agent: "worker", model: "fixture/model", status: "Running / busy" })
-  const screen = await testRender(() => <ChildList api={api} load={async cursor => { page++; return { version: VERSION, title: "Parent task", items: cursor ? [item("second-page")] : [item("first-child"), item("nested-child")], ...(!cursor ? { next: "next" } : {}) } }} open={id => { opened = id }} descend={id => { descended = id }} back={() => { backed = true }} />, { width: 60, height: 24 })
+  const load = async (cursor?: string) => {
+    page++
+    const items = cursor ? [child("second-page")] : [child("first-child"), child("nested-child")]
+    return { version: VERSION, title: "Parent task", items, next: cursor ? undefined : "next" }
+  }
+  const screen = await testRender(() => <ChildList api={api} load={load}
+    open={id => { opened = id }} descend={id => { descended = id }} back={() => { backed = true }} />, { width: 60, height: 24 })
   t.after(() => screen.renderer.destroy())
-  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await screen.renderOnce() }
-  await settle()
-  screen.mockInput.pressKey(KeyCodes.ARROW_DOWN)
-  await settle()
+  const { frame, find, until, key, type, esc } = controls(screen)
+  await until(() => frame().includes("first-child"))
+  key(KeyCodes.ARROW_DOWN)
+  await screen.renderOnce()
   inputMode = "modal"
-  screen.mockInput.pressKey(KeyCodes.RETURN)
-  await settle()
+  key(KeyCodes.ARROW_UP)
+  key("return")
+  await screen.renderOnce()
   assert.equal(opened, "")
   inputMode = "context-manager"
-  await screen.mockInput.typeText("f")
-  await settle()
-  screen.mockInput.pressKey(KeyCodes.RETURN)
-  await settle()
+  assert.equal((find("cm-subagents") as SelectRenderable).getSelectedIndex(), 1)
+  await type("f")
+  await until(() => page === 2)
+  key("return")
+  await screen.renderOnce()
   assert.equal(opened, "nested-child")
-  await screen.mockInput.typeText("s")
+  await type("s")
   assert.equal(descended, "nested-child")
-  await screen.mockInput.typeText("n")
-  await settle()
-  assert.match(screen.captureCharFrame(), /second-page/)
-  await screen.mockInput.typeText("p")
-  await settle()
-  assert.match(screen.captureCharFrame(), /first-child/)
-  screen.mockInput.pressEscape()
-  await settle()
-  assert.equal(backed, true)
+  await type("n")
+  await until(() => frame().includes("second-page"))
+  await type("p")
+  await until(() => frame().includes("first-child"))
+  esc()
+  await until(() => backed)
   assert.equal(page, 4)
+})
+
+test("the observer only advertises available actions for deleted ranges and help", async t => {
+  const view = await setup(t, 80, 24, ({ data, host }) => {
+    Object.assign(host, { readOnly: true })
+    data.session.metadata![KEY] = append(emptyPolicy(data.session.id), operation("delete", [turns(data.messages)[0]]))
+  })
+  await view.until(() => view.frame().includes("DELETED"))
+  view.key("return")
+  await view.until(() => view.frame().includes("This range is deleted"))
+  assert.doesNotMatch(view.frame(), /Ctrl\+E|restore/)
+  await view.type("?")
+  await view.until(() => view.frame().includes("READ-ONLY CONTEXT"))
+  assert.match(view.frame(), /Esc close help/)
+  assert.doesNotMatch(view.frame(), /Esc back/)
+  view.esc()
+  await view.until(() => !!view.find("cm-ranges"))
+  assert.deepEqual(view.navigations, [])
 })
 
 test("observer preserves open ranges and marks stale snapshots without changing the child", async t => {
   const view = await setup(t, 80, 30, ({ host }) => { Object.assign(host, { readOnly: true }) })
-  await view.until(() => view.frame().includes("Read-only · refreshes"))
   await view.type(" ")
   await view.type("f")
   await view.until(() => view.frame().includes("+ open"))
   const load = view.controller.load.bind(view.controller)
   view.controller.load = async () => { throw new Error("Session removed") }
+  await view.type("f")
+  await view.screen.renderOnce()
+  assert.match(view.frame(), /Snapshot stale: Error: Session removed/)
+  view.controller.load = async () => { throw new Error("Still unavailable") }
   await new Promise(resolve => setTimeout(resolve, 2100))
-  await view.until(() => view.frame().includes("Snapshot stale: Error: Session removed"))
+  await view.until(() => view.frame().includes("Snapshot stale: Error: Still unavailable"))
   assert.match(view.frame(), /Turn 1/)
   assert.equal(view.data.jobs, 0)
   assert.equal(readPolicy(view.data.session).revision, 0)
@@ -337,7 +458,6 @@ for (const width of [80, 60]) test(`saved pruning opens and restores after a bac
     data.session.metadata![KEY] = append(emptyPolicy(session.id), operation("tool-prune-all", turns(data.messages.filter(m => !["system", "idle"].includes(m.info.kind)))))
     data.messages.push(...transcriptView(session, [{ id: "msg_child_done", type: "synthetic", text: "CHILD_COMPLETION", time: { created: 100 } }]))
   })
-  await view.until(() => view.frame().includes("Ready."))
   const original = JSON.stringify(view.data.messages)
   const before = await view.controller.load()
   assert.equal(before.blocks.length, 4)
@@ -361,7 +481,6 @@ for (const width of [80, 60]) test(`shell-led range summarizes and restores at $
     data.session = sessionView(session)
     data.messages = transcriptView(session, native)
   })
-  await view.until(() => view.frame().includes("Ready."))
   assert.match(view.frame(), /Turn 1 · SHELL/)
   assert.match(view.frame(), /echo SHELL_FACT/)
   const original = JSON.stringify(view.data.messages)
@@ -390,8 +509,7 @@ for (const width of [80, 60]) test(`reasoning pruning keeps ordinary status and 
       await update(id, metadata, expected)
     }
   })
-  await view.until(() => view.frame().includes("Ready."))
-  const stats = (index: number) => (view.screen.renderer.root.findDescendantById(`cm-range-stats-${index}`) as TextRenderable | undefined)?.plainText ?? ""
+  const stats = (index: number) => (view.find(`cm-range-stats-${index}`) as TextRenderable | undefined)?.plainText ?? ""
   assert.doesNotMatch(view.frame(), /Reasoning blocked/)
   const before = JSON.stringify(view.data.messages)
   await view.type(" ")
@@ -425,7 +543,6 @@ for (const width of [80, 60]) test(`reasoning pruning keeps ordinary status and 
 
 for (const width of [80, 60]) test(`Delete removes a range and Ctrl+E immediately restores it at ${width} columns`, async (t) => {
   const view = await setup(t, width, 24)
-  await view.until(() => view.frame().includes("Ready."))
   const before = await view.controller.load()
   await view.type(" ")
   view.key(KeyCodes.ARROW_DOWN)
@@ -450,13 +567,12 @@ for (const width of [80, 60]) test(`staged revert shows retained raw turns and r
     data.session.metadata![KEY] = append(emptyPolicy(data.session.id), { ...operation("compact", turns(data.messages)), summary: "SAVED_CROSSING_SUMMARY" })
     data.session.revert = { messageID: data.messages[4].info.id }
   })
-  await view.until(() => view.frame().includes("Ready."))
   assert.deepEqual((await view.controller.load()).blocks.map((block) => block.kind), ["turn", "turn"])
   assert.ok(!view.frame().includes("SUMMARY"))
   const saved = JSON.stringify(view.data.session.metadata)
   await view.type("  ")
   await view.compact(6)
-  await view.until(() => view.frame().includes("undo/unrevert"))
+  await view.until(() => view.frame().includes("Undo is pending") && view.frame().includes("/redo"))
   assert.equal(JSON.stringify(view.data.session.metadata), saved)
   delete view.data.session.revert
   await view.type("f")
@@ -469,7 +585,6 @@ test("native modal input ownership blocks inspector actions and resumes cleanly"
   const { state, calls, control } = pausedControl()
   state.pause = undefined
   const view = await setup(t, 80, 24, ({ host }) => { host.auto = control })
-  await view.until(() => view.frame().includes("Ready."))
   await view.type(" ")
   await view.type(" ")
   view.setInputMode("modal")
@@ -502,8 +617,7 @@ test("overview stays quiet, keeps totals visible, and exposes complete diagnosti
     budget: { tokens: 100000, local: 80000, source: "provider-matched", multiplier: 1.3, added: 0, removed: 0 },
   }
   const view = await setup(t, 120, 30, undefined, {}, runtime)
-  await view.until(() => view.frame().includes("Ready."))
-  const find = (id: string) => view.screen.renderer.root.findDescendantById(id)
+  const { find } = view
   assert.ok(view.frame().includes("Overview") && view.frame().includes("72%"))
   assert.ok(view.frame().includes("Text breakdown") && view.frame().includes("Provider-based estimate"))
   for (const text of ["ses_test", "revision", "Context tokenizer", "Runtime inventory", "Last reported usage", "provider-matched"])
@@ -543,7 +657,6 @@ test("narrow terminals reveal the wrapped end row across resize and pane remount
       && row.y >= list.viewport.y && row.y + row.height <= list.viewport.y + list.viewport.height
       && row.x >= list.viewport.x && row.x + row.width <= list.viewport.x + list.viewport.width
   }
-  await view.until(() => view.frame().includes("Ready."))
   await view.type(" ")
   view.key(KeyCodes.ARROW_DOWN)
   await view.type(" ")
@@ -581,7 +694,6 @@ test("narrow terminals reveal the wrapped end row across resize and pane remount
 
 test("empty conversations show an honest empty state without an invented budget", async (t) => {
   const view = await setup(t, 80, 24, ({ data }) => { data.messages = [] })
-  await view.until(() => view.frame().includes("Ready."))
   assert.ok(view.frame().includes("No turns to show") && view.frame().includes("No request estimate yet"))
   assert.equal(view.screen.renderer.root.findDescendantById("cm-budget-meter"), undefined)
   view.esc()
@@ -590,7 +702,6 @@ test("empty conversations show an honest empty state without an invented budget"
 
 test("Space ranges use configured pruning and compaction autoapplies without recovery shortcuts", async (t) => {
   const { data, frame, until, type, key, compact } = await setup(t)
-  await until(() => frame().includes("Ready."))
   assert.ok(frame().includes("Local text"))
   await type("n")
   await until(() => /Local text.* chars/.test(frame()))
@@ -613,8 +724,7 @@ test("Space ranges use configured pruning and compaction autoapplies without rec
 })
 
 test("compaction configuration combines pruning, forces reasoning for deletion and keeps context totals visible", async (t) => {
-  const { data, controller, screen, frame, until, type, key, esc } = await setup(t, 120, 32)
-  await until(() => frame().includes("Ready."))
+  const { data, controller, screen, frame, until, type, key, esc, modeAt } = await setup(t, 120, 32)
   await type("c")
   assert.equal(screen.renderer.root.findDescendantById("cm-compaction-config"), undefined)
   await type("  c")
@@ -638,8 +748,7 @@ test("compaction configuration combines pruning, forces reasoning for deletion a
   assert.equal((screen.renderer.root.findDescendantById("cm-range-stats-0") as TextRenderable).plainText, "1 pruned · reasoning removed")
   assert.match((screen.renderer.root.findDescendantById("cm-range-title-0") as TextRenderable).plainText, /USER/)
   await type("c")
-  key(KeyCodes.HOME)
-  for (let n = 0; n < 3; n++) key(KeyCodes.ARROW_DOWN)
+  modeAt(3)
   await type(" ")
   key(KeyCodes.HOME)
   await type(" ")
@@ -656,7 +765,6 @@ test("compaction configuration combines pruning, forces reasoning for deletion a
 
 for (const mode of [0, 1, 2, 3]) test(`Ctrl+E immediately restores pruning mode ${mode} without a model call`, async (t) => {
   const view = await setup(t, 100, 30)
-  await view.until(() => view.frame().includes("Ready."))
   const original = structuredClone(view.data.messages)
   await view.type("  ")
   await view.compact(mode)
@@ -681,7 +789,6 @@ test("immediate restoration applies disjoint mixed ranges once and respects nati
       ...operation("compact", [blocks[0]]), summary: "Selected summary",
     }), operation("prune-reason", [blocks[2]]))
   })
-  await view.until(() => view.frame().includes("Ready."))
   await view.type("  ")
   view.key(KeyCodes.END)
   await view.type("  ")
@@ -690,16 +797,15 @@ test("immediate restoration applies disjoint mixed ranges once and respects nati
   await view.screen.renderOnce()
   assert.equal(readPolicy(view.data.session).revision, 2)
   view.setInputMode("context-manager")
-  let release!: () => void
-  const waiting = new Promise<void>((resolve) => { release = resolve })
-  t.after(async () => release())
+  const gate = deferred()
+  t.after(() => gate.resolve())
   let preparations = 0
   let writes = 0
   const prepare = view.controller.prepareRestore.bind(view.controller)
   view.controller.prepareRestore = async (...args) => {
     preparations++
     const result = await prepare(...args)
-    await waiting
+    await gate.promise
     return result
   }
   const update = view.host.update
@@ -707,7 +813,7 @@ test("immediate restoration applies disjoint mixed ranges once and respects nati
   view.key("e", { ctrl: true })
   await view.until(() => preparations === 1)
   view.key("e", { ctrl: true })
-  release()
+  gate.resolve()
   await view.until(() => view.frame().includes("context layers restored"))
   assert.equal(preparations, 1)
   assert.equal(writes, 1)
@@ -719,7 +825,6 @@ test("immediate restoration applies disjoint mixed ranges once and respects nati
 
 test("immediate restoration still rechecks idle state before applying", async (t) => {
   const view = await setup(t, 100, 30)
-  await view.until(() => view.frame().includes("Ready."))
   await view.type("  ")
   await view.compact(0)
   await view.until(() => view.frame().includes("Pruning applied"))
@@ -736,16 +841,21 @@ test("immediate restoration still rechecks idle state before applying", async (t
 })
 
 test("configuration picker consumes model keys, keeps selection and fits a small terminal", async (t) => {
-  const { data, screen, frame, until, type, key } = await setup(t, 80, 24, ({ data, host }) => {
+  const { data, screen, frame, until, type, key, setInputMode, modeAt } = await setup(t, 80, 24, ({ data, host }) => {
     host.models = async () => [data.model, { ...data.model, id: "other", providerID: "alternate", name: "Other", variants: [{ id: "low" }] }]
   })
-  await until(() => frame().includes("Ready."))
   await type("  c")
   await until(() => frame().includes("Compaction configuration"))
   const config = screen.renderer.root.findDescendantById("cm-compaction-config")!
   const footer = screen.renderer.root.findDescendantById("cm-hotkeys")!
   assert.ok(config.y + config.height <= footer.y && footer.y + footer.height <= 24)
   await type("m")
+  setInputMode("modal")
+  await type("blocked")
+  key("return")
+  await screen.renderOnce()
+  assert.match(frame(), /Type to filter/)
+  setInputMode("context-manager")
   await type("alternate")
   key("return")
   await until(() => frame().includes("alternate/other"))
@@ -757,8 +867,7 @@ test("configuration picker consumes model keys, keeps selection and fits a small
   await until(() => frame().includes("Effort: low"))
   screen.renderer.resize(80, 18)
   await until(() => footer.y + footer.height <= 18)
-  key(KeyCodes.HOME)
-  for (let n = 0; n < 5; n++) key(KeyCodes.ARROW_DOWN)
+  modeAt(5)
   await type(" ")
   await until(() => frame().includes("[+] Summarize (brief)"))
   screen.renderer.resize(80, 24)
@@ -772,7 +881,6 @@ test("configuration picker consumes model keys, keeps selection and fits a small
 
 for (const width of [80, 60]) for (const isolation of ["head", "total"] as const) test(`summary isolation ${isolation} works in the ${width}-column compaction menu`, async (t) => {
   const view = await setup(t, width, 24, undefined, {}, { sessionID: "ses_test", time: 1, warnings: [], system: ["PRIVATE_RUNTIME"] })
-  await view.until(() => view.frame().includes("Ready."))
   view.key(KeyCodes.ARROW_DOWN)
   await view.type("  c")
   await view.until(() => !!view.screen.renderer.root.findDescendantById("cm-compaction-config"))
@@ -780,15 +888,12 @@ for (const width of [80, 60]) for (const isolation of ["head", "total"] as const
   assert.ok(modes.options[7].name.startsWith("[ ]") && modes.options[8].name.startsWith("[ ]"))
   view.key(KeyCodes.HOME)
   await view.type(" ")
-  view.key(KeyCodes.HOME)
-  for (let n = 0; n < 8; n++) view.key(KeyCodes.ARROW_DOWN)
+  view.modeAt(8)
   await view.type(" ")
   await view.until(() => modes.options[8].name.startsWith("[-]"))
-  view.key(KeyCodes.HOME)
-  for (let n = 0; n < 5; n++) view.key(KeyCodes.ARROW_DOWN)
+  view.modeAt(5)
   await view.type(" ")
-  view.key(KeyCodes.HOME)
-  for (let n = 0; n < (isolation === "head" ? 7 : 8); n++) view.key(KeyCodes.ARROW_DOWN)
+  view.modeAt(isolation === "head" ? 7 : 8)
   await view.type(" ")
   await view.until(() => modes.options[isolation === "head" ? 7 : 8].name.startsWith("[+]"))
   assert.ok(modes.options[isolation === "head" ? 8 : 7].name.startsWith("[ ]"))
@@ -801,9 +906,54 @@ for (const width of [80, 60]) for (const isolation of ["head", "total"] as const
   assert.ok(!prompt.includes("Question 2") && !prompt.includes("PRIVATE_RUNTIME"))
 })
 
+test("closing a summary preserves the cursor, closed ranges and the open endpoint", async t => {
+  const view = await setup(t, 100, 30, ({ data }) => {
+    const op = { ...operation("brief", [turns(data.messages)[2]]), summary: "THIRD SUMMARY" }
+    data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
+  })
+  await view.type("  ")
+  view.key(KeyCodes.ARROW_DOWN)
+  await view.type(" ")
+  view.key(KeyCodes.ARROW_DOWN)
+  view.key("return")
+  await view.until(() => view.frame().includes("Summary reader"))
+  view.esc()
+  await view.until(() => view.frame().includes("Ready."))
+  assert.match(view.frame(), /Selected \(1 \+ open\)/)
+  await view.type(" ")
+  await view.until(() => view.frame().includes("Selected (2)"))
+  assert.match(view.title(0), /R1 ·/)
+  assert.match(view.title(1), /R2 ·/)
+  assert.match(view.title(2), /R2 ·/)
+})
+
+test("the inspector owns the refresh after closing a summary, including errors", async t => {
+  const view = await setup(t, 100, 30, ({ data }) => {
+    const op = { ...operation("brief", [turns(data.messages)[0]]), summary: "FIRST SUMMARY" }
+    data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
+  })
+  await view.type("  ")
+  view.key("return")
+  await view.until(() => view.frame().includes("Summary reader"))
+  const gate = deferred()
+  const load = view.controller.load.bind(view.controller)
+  let loads = 0
+  view.controller.load = async () => { loads++; await gate.promise; throw new Error("Cannot reload context") }
+  try {
+    view.esc()
+    await view.until(() => loads === 1 && !!view.find("cm-ranges"))
+    await view.type("c")
+    assert.equal(!!view.find("cm-compaction-config"), false)
+  } finally { gate.resolve() }
+  await view.until(() => view.frame().includes("Cannot reload context"))
+  assert.equal(loads, 1)
+  view.controller.load = load
+  await view.type("f")
+  await view.until(() => view.frame().includes("Ready."))
+})
+
 test("fullscreen summary is read-only until manual edit; save appends a revision without undo", async (t) => {
   const { data, controller, frame, until, type, key, esc, compact } = await setup(t)
-  await until(() => frame().includes("Ready."))
   await type("  ")
   await compact(5)
   await until(() => frame().includes("Summaries applied automatically"))
@@ -839,7 +989,6 @@ test("model edits use fresh summary-only dialogue, review/revise before apply, t
     host.models = async () => [data.model, { ...data.model, providerID: "alternate", id: "other", name: "Alternate", variants: [{ id: "low" }] }]
     data.responses = ["APPLIED_ONLY", "FIRST_PROPOSAL", "SECOND_PROPOSAL"]
   })
-  await until(() => frame().includes("Ready."))
   await type("  ")
   await compact(5)
   await until(() => frame().includes("Summaries applied automatically"))
@@ -882,7 +1031,6 @@ test("reader separators frame scrolling content and keep footer reserved at narr
     const op = { ...operation("brief", select(turns(data.messages), 0, 0)), summary: Array.from({ length: 160 }, (_, n) => `LINE_${String(n).padStart(3, "0")}`).join("\n") }
     data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
   })
-  await until(() => frame().includes("Ready."))
   key("return")
   await until(() => frame().includes("LINE_000"))
   const scroll = screen.renderer.root.findDescendantById("cm-summary-scroll") as ScrollBoxRenderable
@@ -928,17 +1076,15 @@ test("reader separators frame scrolling content and keep footer reserved at narr
 })
 
 for (const width of [80, 60]) test(`batch shows live token estimates even in character view at ${width} columns`, async (t) => {
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
+  const gate = deferred()
   let progress = { output: 0, reasoning: 0, requests: 1 }
   let unavailable = false
   const view = await setup(t, width, 24, ({ host }) => {
     const generate = host.generate
-    host.generate = async (...args) => { await gate; return generate(...args) }
+    host.generate = async (...args) => { await gate.promise; return generate(...args) }
     host.progress = async () => { if (unavailable) throw new Error("Fixture progress unavailable"); return progress }
   })
   try {
-    await view.until(() => view.frame().includes("Ready."))
     await view.type("n  ")
     await view.until(() => view.frame().includes("Conversation · chars"))
     await view.compact(5)
@@ -958,7 +1104,7 @@ for (const width of [80, 60]) test(`batch shows live token estimates even in cha
     assert.doesNotMatch(status(), /output|reasoning|chars/)
     assert.match(view.frame(), /cancel agents/)
     assert.equal(readPolicy(view.data.session).revision, 0)
-  } finally { release() }
+  } finally { gate.resolve() }
   await view.until(() => view.frame().includes("Summaries applied automatically"))
 })
 
@@ -976,7 +1122,6 @@ for (const width of [80, 60]) for (const review of ["too large", "too small"] as
     host.update = async (...args) => { writes++; await update(...args) }
   })
   try {
-    await view.until(() => view.frame().includes("Ready."))
     const selected = (await view.controller.load()).blocks.slice(0, 1)
     const op = operation("compact", selected)
     const after = replacementTokens({ ...op, summary: first }, selected)
@@ -1009,7 +1154,6 @@ for (const width of [80, 60]) for (const mapping of ["override", "model"] as con
       return generate(...args)
     }
   }, { summarizer: choice, tokenizer: { overrides: mapping === "override" ? { "azure/summary": "cl100k_base" } : {} } })
-  await until(() => frame().includes("Ready."))
   await type("  ")
   key(KeyCodes.ARROW_DOWN)
   key(KeyCodes.ARROW_DOWN)
@@ -1052,7 +1196,6 @@ for (const width of [80, 60]) for (const mapping of ["override", "model"] as con
 
 test("immediate summary restoration and contextual help keep the content visible", async (t) => {
   const { data, screen, frame, until, type, key, esc, compact } = await setup(t, 120, 32)
-  await until(() => frame().includes("Ready."))
   await type("?")
   await until(() => frame().includes("RANGE MENU HOTKEYS"))
   esc()
@@ -1069,7 +1212,7 @@ test("immediate summary restoration and contextual help keep the content visible
 })
 
 test("failed projection reports source mismatch without advertising removed recovery actions", async (t) => {
-  const { data, frame, until, type } = await setup(t, 140, 35, ({ data }) => {
+  const { data, frame, until, type } = await renderInspector(t, 140, 35, ({ data }) => {
     const op = operation("tool-prune", select(turns(data.messages), 0, 0), pruneRule())
     data.session.metadata![KEY] = append(emptyPolicy(data.session.id), { ...op, beforeHash: "invalid" })
   })
@@ -1083,7 +1226,6 @@ test("a stable live theme updates mounted text and dialog surfaces without reset
   const { state, control } = pausedControl()
   state.pause = undefined
   const view = await setup(t, 80, 24, ({ host }) => { host.auto = control })
-  await view.until(() => view.frame().includes("Ready."))
   await view.type("  a")
   await view.until(() => !!view.screen.renderer.root.findDescendantById("cm-strategy-picker"))
   const total = view.screen.renderer.root.findDescendantById("cm-context-total") as TextRenderable
@@ -1132,7 +1274,6 @@ for (const mode of ["dark", "light"] as const) test(`${mode} hotkeys use semanti
 test("Enter on an ordinary turn opens user/final response fullscreen and preserves cursor and open selection", async (t) => {
   const { data, screen, frame, until, type, key, esc, compact } = await setup(t, 120, 32)
   const original = structuredClone(data.messages)
-  await until(() => frame().includes("Ready."))
   key(KeyCodes.ARROW_DOWN)
   await type(" ")
   key(KeyCodes.ARROW_DOWN)
@@ -1163,7 +1304,6 @@ test("turn reader scrolls long user/final messages with fixed header/footer at 8
       if (part.type === "text") part.text = Array.from({ length: 100 }, (_, n) => `${index ? "FINAL" : "USER"}_${n}`).join("\n")
     }
   })
-  await until(() => frame().includes("Ready."))
   key("return")
   await until(() => frame().includes("Turn reader"))
   const scroll = screen.renderer.root.findDescendantById("cm-turn-scroll") as ScrollBoxRenderable
@@ -1190,7 +1330,6 @@ test("unfinished busy turns can be inspected without treating partial text as th
     const last = data.messages.at(-1)!.info
     if (last.role === "assistant") { last.finish = undefined; last.time.completed = undefined }
   })
-  await until(() => frame().includes("Ready."))
   key(KeyCodes.ARROW_DOWN)
   key(KeyCodes.ARROW_DOWN)
   key("return")
@@ -1208,7 +1347,6 @@ test("rows use the default four-line maximum, uppercase kinds and sparse stats",
     const op = { ...operation("compact", [turns(data.messages)[1]]), summary: "SUMMARY_FIRST\nSUMMARY_SECOND\nSUMMARY_THIRD\nSUMMARY_FOURTH_HIDDEN" }
     data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
   })
-  await until(() => frame().includes("Ready."))
   const find = (id: string) => screen.renderer.root.findDescendantById(id)!
   const first = find("cm-range-0")
   const summary = find("cm-range-1")
@@ -1242,7 +1380,6 @@ test("content-sized list keeps wrapping previews clipped and distant cursor visi
     const part = data.messages[0].parts[0]
     if (part.type === "text") part.text = "WRAPPED_PREVIEW ".repeat(100)
   })
-  await until(() => frame().includes("Ready."))
   const preview = screen.renderer.root.findDescendantById("cm-range-preview-text-0") as TextRenderable
   assert.ok(preview.virtualLineCount > 3)
   preview.scrollY = 1
@@ -1281,13 +1418,12 @@ test("content-sized list keeps wrapping previews clipped and distant cursor visi
 })
 
 for (const limit of [3, 6]) test(`configured ${limit}-line rows shrink to content without blank padding`, async (t) => {
-  const { screen, frame, until } = await setup(t, 180, 48, ({ data }) => {
+  const { screen, title } = await setup(t, 180, 48, ({ data }) => {
     const first = data.messages[0].parts[0]
     if (first.type === "text") first.text = "One\n\nTwo\n\nThree\nFour\nFive\nSix"
     const op = { ...operation("brief", [turns(data.messages)[1]]), summary: "Short summary" }
     data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
   }, { ui: { maxLinesPerTurn: limit } })
-  await until(() => frame().includes("Ready."))
   const row = screen.renderer.root.findDescendantById("cm-range-0")!
   const summary = screen.renderer.root.findDescendantById("cm-range-1")!
   const next = screen.renderer.root.findDescendantById("cm-range-2")!
@@ -1295,18 +1431,16 @@ for (const limit of [3, 6]) test(`configured ${limit}-line rows shrink to conten
   assert.equal(summary.height, 2)
   assert.equal(summary.y, row.y + row.height)
   assert.equal(next.y, summary.y + summary.height)
-  assert.match((screen.renderer.root.findDescendantById("cm-range-title-1") as TextRenderable).plainText, / · SUMMARY$/)
+  assert.match(title(1), / · SUMMARY$/)
 })
 
 test("R labels identify closed/open ranges and unfinished endpoints remain selectable while busy", async (t) => {
-  const { data, screen, frame, until, type, key, compact } = await setup(t, 180, 48, ({ data }) => {
+  const { data, screen, frame, until, type, key, compact, title } = await setup(t, 180, 48, ({ data }) => {
     const first = data.messages[1].info
     if (first.role === "assistant") { first.finish = "tool-calls"; first.time.completed = undefined }
     data.messages.pop()
     data.idle = false
   })
-  const title = (index: number) => (screen.renderer.root.findDescendantById(`cm-range-title-${index}`) as TextRenderable).plainText
-  await until(() => frame().includes("Ready."))
   await type(" ")
   await until(() => title(0).includes("R1*"))
   await type(" ")
@@ -1364,6 +1498,67 @@ test("paused inspector saves strategy without executing and explicit Run starts 
   assert.deepEqual(calls.map((call) => call.action), ["strategy", "run"])
 })
 
+test("a poll started before Run cannot dismiss the new AUTO state", async t => {
+  const { control } = pausedControl()
+  const view = await setup(t, 100, 30, ({ host }) => { host.auto = control })
+  await view.until(() => view.frame().includes("PAUSED (manual)"))
+  const gate = deferred<AutoState>()
+  let polling = false
+  const read = control.state
+  control.state = () => { polling = true; return gate.promise }
+  try {
+    await view.until(() => polling)
+    await view.type("g")
+    await view.until(() => view.frame().includes("PAUSED (auto)"))
+  } finally {
+    control.state = read
+    gate.resolve({ strategy: "MANUAL" })
+  }
+  await gate.promise
+  await view.screen.renderOnce()
+  assert.deepEqual(view.navigations, [])
+  assert.match(view.frame(), /PAUSED \(auto\)/)
+})
+
+test("a paused exit command cannot navigate after inspector disposal", async t => {
+  const { control, calls } = pausedControl()
+  const gate = deferred()
+  const command = control.command
+  control.command = async (id, input) => {
+    const result = await command(id, input)
+    await gate.promise
+    return result
+  }
+  const view = await setup(t, 100, 30, ({ host }) => { host.auto = control })
+  await view.until(() => view.frame().includes("PAUSED"))
+  view.esc()
+  await view.until(() => !!view.find("cm-pause-exit"))
+  try {
+    await view.type("aa")
+    assert.deepEqual(calls.map(input => input.action), ["abort"])
+    view.screen.renderer.destroy()
+  } finally { gate.resolve() }
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(view.navigations, [])
+})
+
+test("paused exit only accepts unmodified action keys", async t => {
+  const { control, calls, state } = pausedControl()
+  state.pause!.tokens = state.pause!.threshold
+  const view = await setup(t, 100, 30, ({ host }) => { host.auto = control })
+  await view.until(() => view.frame().includes("PAUSED"))
+  view.esc()
+  await view.until(() => view.frame().includes("Resume and exit"))
+  view.key("a", { ctrl: true })
+  view.key("r", { ctrl: true })
+  await view.screen.renderOnce()
+  assert.equal(calls.length, 0)
+  assert.ok(view.find("cm-pause-exit"))
+  await view.type("r")
+  await view.until(() => view.navigations.length === 1)
+  assert.deepEqual(calls.map(input => input.action), ["resume"])
+})
+
 test("child strategy picker reports MANUAL coercion and displays AUTO_PER_TURN", async (t) => {
   const { state, control } = pausedControl()
   state.pause = undefined
@@ -1371,7 +1566,6 @@ test("child strategy picker reports MANUAL coercion and displays AUTO_PER_TURN",
   const command = control.command
   control.command = async (id, input) => command(id, input.action === "strategy" && input.strategy === "MANUAL" ? { ...input, strategy: "AUTO_PER_TURN" } : input)
   const { frame, until, type, key } = await setup(t, 140, 35, ({ host, data }) => { data.session.parentID = "ses_parent"; host.auto = control })
-  await until(() => frame().includes("Ready."))
   await type("a")
   await until(() => frame().includes("Autocompaction strategy"))
   key(KeyCodes.ARROW_UP)
@@ -1498,45 +1692,50 @@ test("paused exit can abort instead of resuming above threshold", async (t) => {
   assert.deepEqual(calls.map((call) => call.action), ["abort"])
 })
 
-test("automatic inspector opening verifies a live gate and ignores stale metadata", async () => {
-  const { state, control } = pausedControl()
+function suspensionEvents(control: () => Promise<AutoControl>) {
   const opened: string[] = []
-  let handler: ((event: { data: { sessionID: string; metadata: Record<string, unknown> } }) => void) | undefined
+  const warnings: string[] = []
+  let handler: ((event: { data: { sessionID: string; metadata: Record<string, unknown> } }) => Promise<void>) | undefined
   const api = {
     data: { on: (_type: string, fn: typeof handler) => { handler = fn; return () => { handler = undefined } } },
     keymap: { mode: { current: () => "base" } },
-    ui: { router: { current: () => ({ type: "session", sessionID: "ses_test" }), navigate: (route: { name: string }) => { opened.push(route.name) } }, toast: { show: () => {} } },
+    ui: {
+      router: { current: () => ({ type: "session", sessionID: "ses_test" }), navigate: (route: { name: string }) => { opened.push(route.name) } },
+      toast: { show: ({ message }: { message: string }) => { warnings.push(message) } },
+    },
   } as unknown as InspectorUI
-  const off = watchSuspensions(api, async () => control)
-  const metadata = { [AUTO_KEY]: structuredClone(state) }
+  const off = watchSuspensions(api, control)
+  const emit = (state?: AutoState) => handler!({ data: { sessionID: "ses_test", metadata: { [AUTO_KEY]: structuredClone(state) } } })
+  return { emit, opened, warnings, close: () => { off(); assert.equal(handler, undefined) } }
+}
+
+test("automatic inspector opening verifies a live gate and ignores stale metadata", async () => {
+  const { state, control } = pausedControl()
+  const events = suspensionEvents(async () => control)
+  const notice = structuredClone(state)
   state.pause = undefined
-  handler!({ data: { sessionID: "ses_test", metadata } })
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.equal(opened.length, 0)
-  state.pause = pausedControl().state.pause
-  handler!({ data: { sessionID: "ses_test", metadata } })
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(opened, ["context-manager"])
-  off()
-  assert.equal(handler, undefined)
+  await events.emit(notice)
+  assert.deepEqual(events.opened, [])
+  state.pause = notice.pause
+  await Promise.all([events.emit(notice), events.emit(notice)])
+  assert.deepEqual(events.opened, ["context-manager"])
+  events.close()
 })
 
-test("unsubscribing suspension events prevents a late inspection from reopening the UI", async () => {
+for (const reason of ["unsubscribing", "clearing the pause", "starting AUTO"]) test(`${reason} revokes an in-flight suspension check`, async () => {
   const { state, control } = pausedControl()
-  const gate = deferred()
+  const gate = deferred<AutoState>()
   const entered = deferred()
-  let handler!: (event: { data: { sessionID: string; metadata: Record<string, unknown> } }) => void
-  const opened: unknown[] = []
-  const api = {
-    data: { on: (_type: string, fn: typeof handler) => { handler = fn; return () => {} } },
-    keymap: { mode: { current: () => "base" } },
-    ui: { router: { current: () => ({ type: "session", sessionID: "ses_test" }), navigate: (route: unknown) => opened.push(route) }, toast: { show: (value: unknown) => opened.push(value) } },
-  } as unknown as InspectorUI
-  const off = watchSuspensions(api, async () => { entered.resolve(); await gate.promise; return control })
-  handler({ data: { sessionID: "ses_test", metadata: { [AUTO_KEY]: structuredClone(state) } } })
+  control.state = () => { entered.resolve(); return gate.promise }
+  const events = suspensionEvents(async () => control)
+  const pending = events.emit(state)
   await entered.promise
-  off()
-  gate.resolve()
-  await new Promise(resolve => setTimeout(resolve, 10))
-  assert.deepEqual(opened, [])
+  if (reason === "unsubscribing") events.close()
+  else if (reason === "clearing the pause") await events.emit()
+  else await events.emit({ ...state, pause: { ...state.pause!, phase: "auto" } })
+  gate.resolve(state)
+  await pending
+  assert.deepEqual(events.opened, [])
+  assert.deepEqual(events.warnings, [])
+  if (reason !== "unsubscribing") events.close()
 })

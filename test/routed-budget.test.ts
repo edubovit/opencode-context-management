@@ -6,17 +6,13 @@ import { test } from "node:test"
 import { Message } from "@opencode/ai"
 import { Autocompaction } from "../src/autocompaction.ts"
 import { AGENT, settings } from "../src/config.ts"
-import { setupServer } from "../src/server.ts"
 import { Storage } from "../src/storage.ts"
 import { fixtureHost } from "./fixtures.ts"
-import { mockContext } from "./host-mock.ts"
+import { serverFixture } from "./server-fixture.ts"
 
 test("context gate refuses the hidden effective target of a visible router, including automatic summary requests", async t => {
-  const mock = mockContext()
-  const dir = await mkdtemp(path.join(tmpdir(), "cm-routed-budget-"))
-  const store = new Storage("/fixture", dir)
-  const close = await setupServer(mock.context, store)
-  t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }) })
+  const mock = await serverFixture(t)
+  const { store } = mock
   const session = mock.sessions.get("ses_native")!
   const router = session.model!
   const input = { id: "msg_hi", type: "user" as const, text: "Hi", time: { created: 1 } }

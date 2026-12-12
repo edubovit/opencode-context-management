@@ -7,6 +7,23 @@ import { KEY } from "../src/config.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 import { pruneRule } from "./fixtures.ts"
 
+test("replay observers keep the exact pre-edit selection across pruning, deletion and restoration", () => {
+  const { session, native } = nativeFixture()
+  const raw = activeMessages(transcriptView(session, native))
+  let policy = emptyPolicy(session.id)
+  const before = project(raw, policy)
+  for (const mode of ["prune-reason", "tool-prune-all", "delete", "expand", "expand", "expand"] as const) {
+    policy = append(policy, operation(mode, project(raw, policy)))
+  }
+  const selections: (typeof before)[] = []
+  const restored = project(raw, policy, (_op, selected) => { selections.push(selected) })
+  assert.deepEqual(restored, before)
+  for (const [index, selected] of selections.entries()) {
+    const prior = project(raw, { ...policy, revision: index, operations: policy.operations.slice(0, index) })
+    assert.deepEqual(selected, prior, `pre-image of operation ${index + 1}`)
+  }
+})
+
 test("replay never mutates retained layers when later operations restore and prune them", () => {
   const { session, native, canonical } = nativeFixture()
   const raw = activeMessages(transcriptView(session, native))

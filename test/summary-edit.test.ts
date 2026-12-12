@@ -1,9 +1,9 @@
-import { applySummary } from "./fixtures.ts"
+import { applySummary, messages } from "./fixtures.ts"
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { SummaryEditor } from "../src/summary-editor.ts"
 import { project, readPolicy } from "../src/context.ts"
-import { messages } from "./fixtures.ts"
+import { deferred } from "./async.ts"
 import { setupController } from "./controller-fixture.ts"
 
 async function setup(t: { after(fn: () => Promise<void>): void }) {
@@ -101,6 +101,23 @@ test("closing a pending summary edit discards late output and deletes only its h
   assert.equal((await controller.summary(id)).text, "APPLIED_SUMMARY_ONLY")
   assert.equal(data.removed.length, 2)
   assert.equal(data.aborted.length, 1)
+})
+
+test("a pending summary save excludes a second save and new edit generation", async t => {
+  const { editor, host, data, choice, id, controller } = await setup(t)
+  const entered = deferred(), release = deferred()
+  const update = host.update
+  host.update = async (...args) => { entered.resolve(); await release.promise; await update(...args) }
+  const saving = editor.apply("First save")
+  await entered.promise
+  try {
+    const calls = data.calls.length
+    await assert.rejects(editor.request("Concurrent request", choice), /Wait/)
+    assert.equal(data.calls.length, calls)
+    await assert.rejects(editor.apply("Second save"), /Wait/)
+  } finally { release.resolve(); await saving }
+  assert.equal((await controller.summary(id)).text, "First save")
+  assert.equal(readPolicy(data.session).revision, 2)
 })
 
 test("summary revisions require an exact visible summary target", async (t) => {

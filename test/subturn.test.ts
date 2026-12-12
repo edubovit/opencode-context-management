@@ -98,6 +98,45 @@ test("an old saved middle subturn summary over a now-omitted failure keeps its c
   assert.throws(() => projectRequest(f.native.filter(message => message.id !== middle.id), raw, incoming, compact), /absent/)
 })
 
+test("a tool-only subturn can be summarized after call deletion, then restored one layer at a time", () => {
+  const f = fixture()
+  const middle = f.native[2]
+  assert.equal(middle.type, "assistant")
+  middle.content = middle.content.filter(part => part.type !== "text")
+  const index = f.canonical.findIndex(message => message.id === middle.id)
+  const wrapper = f.canonical[index]
+  assert.equal(wrapper.role, "assistant")
+  f.canonical[index] = Message.make({ ...wrapper, content: wrapper.content.filter(part => part.type !== "text") })
+  f.raw.splice(0, f.raw.length, ...transcriptView(f.session, f.native))
+  f.partition(["batch_0", "batch_1"])
+  const request = () => projectRequest(f.native, f.raw, f.canonical, f.policy)
+  f.save({ ...operation("tool-delete", [f.blocks()[1]]), pruneReason: true })
+  const pruned = request()
+  assert.deepEqual(pruned, f.canonical.toSpliced(index, 2))
+  f.save({ ...operation("brief", [f.blocks()[1]]), summary: "MIDDLE_SUMMARY" })
+  const projected = request()
+  assert.match(JSON.stringify(projected[index + 1]), /MIDDLE_SUMMARY/)
+  assert.deepEqual(projected.toSpliced(index, 2), pruned)
+  f.save(operation("expand", [f.blocks()[1]]))
+  assert.deepEqual(request(), pruned)
+  f.save(operation("expand", [f.blocks()[1]]))
+  assert.deepEqual(request(), f.canonical)
+})
+
+test("restoring a merged deletion never mutates its saved segment pre-images", () => {
+  const f = fixture()
+  f.partition()
+  f.partition([])
+  f.save(operation("delete", f.blocks()))
+  f.save(operation("expand", f.blocks()))
+  f.save(operation("prune-reason", f.blocks()))
+  const result = project(f.raw, f.policy, (op, selected) => {
+    if (op.mode === "expand") selected[0].previous![0].segments!.forEach(segment => Object.freeze(segment))
+  })
+  assert.equal(result[0].reasonPruned, true)
+  assert.equal(result[0].segments?.length, 3)
+})
+
 test("structural canonical projection is an exact no-op including opaque provider state and missing pairs", () => {
   const f = fixture()
   f.partition()
@@ -208,7 +247,7 @@ test("manual split/merge reject invalid selection, busy, reverted and read-only 
   await assert.rejects(controller.splitTurn(ids, 2), /idle/)
   data.idle = true
   data.session.revert = { messageID: "batch_4" }
-  await assert.rejects(controller.splitTurn(ids, 2), /undo\/unrevert/)
+  await assert.rejects(controller.splitTurn(ids, 2), /Undo is pending/)
   delete data.session.revert
   const observer = new Controller({ ...host, readOnly: true }, data.session.id, controller.config, storage)
   await assert.rejects(observer.splitTurn(ids, 2), /read-only/)
@@ -252,7 +291,7 @@ for (const change of ["source", "revision", "revert", "busy"] as const) test(`st
     let reads = 0
     host.idle = async id => { if (++reads === 2) data.idle = false; return idle(id) }
   }
-  await assert.rejects(controller.applyOperations([op], { revision: loaded.policy.revision, fingerprint: loaded.fingerprint }), /changed|undo\/unrevert|idle/)
+  await assert.rejects(controller.applyOperations([op], { revision: loaded.policy.revision, fingerprint: loaded.fingerprint }), /changed|Undo is pending|idle/)
   assert.equal(readPolicy(data.session).operations.some(saved => saved.id === op.id), false)
 })
 

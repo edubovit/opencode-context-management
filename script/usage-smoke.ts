@@ -41,7 +41,6 @@ const verifySummaryJob = async (sessionID: string) => {
   assert.equal(job.metadata?.context_manager_edit, false)
 }
 try {
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some((plugin) => plugin.id === "context-manager" && plugin.state.status === "active"), "plugin activation")
   for (const strategy of ["MANUAL", "AUTO_PER_TURN", "AUTO_SESSION"] as const) {
     test.usage((wire) => noHelpers(wire) ? undefined : { input: 10000, cached: 6000, written: 1000, output: 800, reasoning: 700 })
     const { controller } = await make(strategy)

@@ -104,7 +104,6 @@ async function verifyFork(parentID: string, label: string, before?: string) {
 }
 
 try {
-  await test.until(async () => (await test.client.plugin.list({ location })).data.some((plugin) => plugin.id === "context-manager" && plugin.state.status === "active"), "plugin activation")
   test.respond((wire) => {
     if (!JSON.stringify(wire.messages).includes("<selected_range_")) return undefined
     if (enforceCapacity && tokenCount(JSON.stringify(wire.messages)) > 922000) return { error: { status: 400, code: "context_length_exceeded", message: "Synthetic helper input exceeds capacity" } }

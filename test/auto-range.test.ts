@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { Autocompaction, perTurnRange } from "../src/autocompaction.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { settings } from "../src/config.ts"
-import { turns, readPolicy, type Block } from "../src/context.ts"
+import { project, turns, readPolicy, type Block } from "../src/context.ts"
 import { contentTokens } from "../src/metrics.ts"
 import { FALLBACK_BASIS } from "../src/tokens.ts"
 import { messages } from "./fixtures.ts"
@@ -120,13 +120,14 @@ test("a nonreducing batch marks every member attempted before selecting the next
   t.after(() => auto.close())
   await auto.beforeRequest(raw, { model: { providerID: "test", modelID: "model" }, protectedIDs: blocks.at(-1)!.sourceIDs,
     estimate: policy => {
-      const ids = policy.operations.at(-1)?.sourceIDs
+      const ids = project(raw, policy).find(block => block.summaryID)?.sourceIDs
       if (ids) seen.push(ids)
       return ids?.[0] === blocks[3].sourceIDs[0] ? 40000 : 60000
     } })
   const expected = [blocks.slice(0, 3).flatMap(block => block.sourceIDs), blocks.slice(3, 5).flatMap(block => block.sourceIDs)]
   assert.deepEqual(seen[0], expected[0])
-  assert.ok(seen.slice(1).every(ids => JSON.stringify(ids) === JSON.stringify(expected[1])))
+  assert.ok(seen.length >= 2)
+  for (const ids of seen.slice(1)) assert.deepEqual(ids, expected[1])
   assert.deepEqual(readPolicy(data.session).operations.map(op => op.sourceIDs), [expected[1]])
   assert.equal(data.jobs, 2)
   assert.equal(data.jobs, data.removed.length)

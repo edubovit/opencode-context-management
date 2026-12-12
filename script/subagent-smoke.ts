@@ -123,7 +123,6 @@ const verifyLeaf = async (id: string, start: number) => {
   return cm
 }
 try {
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some((plugin) => plugin.id === "context-manager" && plugin.state.status === "active"), "activation")
   const primary = await make()
   assert.equal((await (await controller(primary)).load()).auto?.strategy, "AUTO_PER_TURN")
   await test.client.session.switchModel({ sessionID: primary, model: { providerID: "fixture", id: "small" } })

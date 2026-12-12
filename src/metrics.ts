@@ -1,5 +1,5 @@
-import type { Block, Envelope } from "./context.ts"
-import { visibleParts } from "./model.ts"
+import type { Block } from "./blocks.ts"
+import { visibleParts, type Envelope } from "./model.ts"
 import type { RuntimeCapture } from "./storage.ts"
 import { chars, toolText } from "./text.ts"
 import { FALLBACK_BASIS, tokenCount, type TokenBasis } from "./tokens.ts"

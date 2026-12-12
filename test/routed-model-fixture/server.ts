@@ -1,5 +1,4 @@
-import { Plugin } from "@opencode/plugin"
-import { Model } from "@opencode/schema/model"
+import { Model, Plugin } from "@opencode/plugin"
 
 export default Plugin.define({
   id: "context-manager-routed-model-test",

@@ -13,10 +13,16 @@ export type FakeUsage = { input: number; cached?: number; written?: number; outp
 export type RequestScope = { sessionID: string; parentID?: string }
 type Reply = string | { text: string; finish: "stop" | "length"; refusal?: string; pause?: Promise<void> } | { tool: { name: string; input: Record<string, unknown>; reasoning?: string } } | { error: { status: number; message: string; code: string } }
 
-export async function fixture(executable = "opencode", destination?: string, options: { subagents?: boolean; keep?: number; plugin?: string } = {}) {
+function versionOf(executable: string) {
   const version = spawnSync(executable, ["--version"], { encoding: "utf8" })
-  let hostVersion = version.stdout?.trim().match(/^opencode v(2\.\S+)$/)?.[1]
+  if (version.error) throw version.error
+  const hostVersion = version.stdout?.trim().match(/^opencode v(2\.\S+)$/)?.[1]
   if (version.status !== 0 || !hostVersion) throw new Error("This smoke test requires OpenCode V2")
+  return hostVersion
+}
+
+export async function fixture(executable = "opencode", destination?: string, options: { subagents?: boolean; keep?: number; plugin?: string } = {}) {
+  let hostVersion = versionOf(executable)
   const versions = [hostVersion]
   const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
   await mkdir(path.join(tmpdir(), "opencode"), { recursive: true })
@@ -133,24 +139,24 @@ export async function fixture(executable = "opencode", destination?: string, opt
     await writeFile(path.join(root, "result.json"), JSON.stringify({ version: hostVersion, versions, result, ...status }, null, 2))
     if (!status.cleaned) throw new Error("Owned host did not stop cleanly")
   }
+  const active = (client: ReturnType<typeof OpenCode.make>, directory: string, id: string) => until(async () => {
+    const plugins = (await client.plugin.list({ location: { directory } })).data
+    const plugin = plugins.find(item => item.id === id)
+    if (plugin?.state.status === "failed") throw new Error(plugin.state.error)
+    return plugin?.state.status === "active" ? plugin : undefined
+  }, `${id} active at ${directory}`)
   const connect = async () => {
     await until(() => url, "server ready")
     const client = OpenCode.make({ baseUrl: url, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } })
-    await until(async () => {
-      const plugins = (await client.plugin.list({ location: { directory: project } })).data
-      const plugin = plugins.find(item => item.id === "context-manager")
-      if (plugin?.state.status === "failed") throw new Error(plugin.state.error)
-      return plugin?.state.status === "active"
-    }, "context-manager active at the fixture project")
+    await active(client, project, "context-manager")
     return client
   }
   let client = await connect().catch(async error => { await close({ passed: false }); throw error })
   return {
-    root, repo, project, get hostVersion() { return hostVersion! }, get client() { return client }, env, get url() { return url }, config, configPath, requests, calls, until, close,
+    root, repo, project, get hostVersion() { return hostVersion }, get client() { return client }, env, get url() { return url }, config, configPath, requests, calls, until, close,
+    waitForPlugin: (id: string, directory = project) => active(client, directory, id),
     restart: async (nextExecutable = executable) => {
-      const version = spawnSync(nextExecutable, ["--version"], { encoding: "utf8" })
-      const nextVersion = version.stdout?.trim().match(/^opencode v(2\.\S+)$/)?.[1]
-      if (version.status !== 0 || !nextVersion) throw new Error("Restart requires an OpenCode V2 executable")
+      const nextVersion = versionOf(nextExecutable)
       const status = await stop()
       if (!status.cleaned) throw new Error("Owned host did not stop cleanly before restart")
       executable = nextExecutable

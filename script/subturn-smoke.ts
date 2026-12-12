@@ -37,10 +37,6 @@ function padded(marker: string, target: number, basis: TokenBasis) {
   return text
 }
 
-async function active() {
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some(plugin => plugin.id === "context-manager" && plugin.state.status === "active"), "context-manager activation")
-}
-
 async function connect(sessionID: string) {
   const remote = remoteHost(test.client, sessionID)
   const initial = await remote.load()
@@ -255,10 +251,28 @@ async function manual() {
   assert.deepEqual(expanded.blocks, regrouped.blocks, "Expanding a summary must retain the saved subturn grouping")
   assert.equal(test.calls.length, beforeExpand)
   assert.deepEqual((await probe()).messages, originalWire.messages, "Expansion must restore the exact next wire, including every tool input/result")
-  const savedPolicy = expanded.policy
+  const middle = regrouped.blocks[1].sourceIDs
+  await controller.prune(middle, { reasoning: true, tools: "delete" })
+  const withoutCalls = await probe()
+  assertToolPairs(withoutCalls, raw, new Set(middle))
+  const middleSummary = "SUBTURN_EMPTY_MIDDLE_SUMMARY"
+  const middleDraft = await controller.summarize("brief", middle)
+  await controller.applyOperations([{ ...middleDraft.operation, summary: middleSummary }], middleDraft)
+  await controller.discard()
+  const replaced = await probe()
+  assertToolPairs(replaced, raw, new Set(middle))
+  const wire = JSON.stringify(replaced.messages)
+  assert.equal(wire.split(middleSummary).length, 2)
+  assert.ok(wire.indexOf("SUBTURN_MANUAL_OUTPUT_1_1") < wire.indexOf(middleSummary))
+  assert.ok(wire.indexOf(middleSummary) < wire.indexOf("SUBTURN_MANUAL_OUTPUT_5_1"))
+  await controller.restoreRanges([middle])
+  assert.deepEqual((await probe()).messages, withoutCalls.messages)
+  await controller.restoreRanges([middle])
+  assert.deepEqual((await probe()).messages, originalWire.messages)
+  checks.push("tool-only middle subturn: delete calls, insert summary in place, expand to no calls and restore the exact wire")
+  const savedPolicy = (await controller.load()).policy
   await disconnect(connection)
   await test.restart()
-  await active()
   connection = await inspect(session.id)
   controller = connection.controller
   const restarted = await controller.load()
@@ -422,8 +436,7 @@ try {
   test.config.permissions.push({ action: "subturn_fixture", resource: "*", effect: "allow" })
   await writeFile(test.configPath, JSON.stringify(test.config, null, 2))
   await test.restart()
-  await active()
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some(plugin => plugin.id === "context-manager-subturn-test-tools" && plugin.state.status === "active"), "synthetic subturn tool activation")
+  await test.waitForPlugin("context-manager-subturn-test-tools")
   await manual()
   await automatic("AUTO_SAFE", 18000, 5, 18000)
   await automatic("FALLBACK_WARNING", 65000, 1, 22000, true)

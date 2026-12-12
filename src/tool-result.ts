@@ -1,7 +1,7 @@
 import type { ToolResultPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { pruneText, type PruneRule } from "./text.ts"
-import { TOOL_OUTPUT_PRUNED } from "./context.ts"
+import { TOOL_OUTPUT_PRUNED } from "./pruning.ts"
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>

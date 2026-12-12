@@ -15,6 +15,11 @@ export type AssistantMessage = MessageBase & {
 }
 export type Message = UserMessage | AssistantMessage
 export type Envelope = { info: Message; parts: Part[] }
+
+export function requireNoUndo(session: Pick<Session, "revert">) {
+  if (session.revert) throw new Error("Undo is pending. Use /redo to restore the conversation or submit your edited prompt first.")
+}
+
 type PartBase = { id: string; sessionID: string; messageID: string; metadata?: Record<string, unknown> }
 export type FilePart = PartBase & { type: "file"; mime: string; filename?: string; url: string }
 export type ToolPart = PartBase & {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
-import { activeMessages, append, blockMessages, emptyPolicy, hash, historyHash, operation, POLICY_VERSION, project, readPolicy, splitAfter, splitOperation, type Block, type Envelope, type Operation, type Policy } from "../src/context.ts"
+import { activeMessages, append, blockMessages, emptyPolicy, hash, historyHash, operation, POLICY_VERSION, project, readPolicy, splitAfter, splitOperation, summaryRangeStart, type Block, type Envelope, type Operation, type Policy } from "../src/context.ts"
 import { KEY } from "../src/config.ts"
 import { inheritFork } from "../src/fork.ts"
 import { policySchema } from "../src/ledger.ts"
@@ -57,6 +57,28 @@ function restore(raw: Envelope[], policy: Policy) {
   }
   assert.fail("Restoration did not exhaust retained layers")
 }
+
+test("a fork keeps an ordinary background continuation ordinary when a different turn was split", () => {
+  const f = fixture()
+  const first: SessionMessageInfo[] = [
+    { id: "earlier", type: "user", text: "Earlier prompt", time: { created: 0 } },
+    { ...f.native[1], id: "earlier_batch" },
+  ]
+  const start = transcriptView(f.session, first)
+  const empty = emptyPolicy(f.session.id)
+  let policy = append(empty, operation("prune-reason", project(start, empty)))
+  const native = [...first, { id: "notice", type: "synthetic" as const, text: "Background result", time: { created: 1 } }, ...f.native]
+  const raw = transcriptView(f.session, native)
+  policy = append(policy, { ...operation("partition", project(raw, policy).slice(-1)), cuts: ["batch_1"] })
+  assert.equal(summaryRangeStart([project(raw, policy)[1]]), false)
+  const copied = native.map((message, index) => ({ ...message, id: `fork_${index}` }))
+  const target = { ...nativeSession("ses_fork"), fork: { sessionID: f.session.id, boundary: { type: "through" as const, messageID: native.at(-1)!.id } } }
+  const child = inheritFork(f.session, native, target, copied, policy)
+  const blocks = project(transcriptView(target, copied), child)
+  assert.deepEqual(blocks[1].sourceIDs, ["fork_2"])
+  assert.equal(summaryRangeStart([blocks[1]]), false)
+  assert.deepEqual(blocks.map(block => block.subturn?.originID), [undefined, undefined, "fork_3", "fork_3"])
+})
 
 function frozenTextEndpoint(summary: boolean, future = false) {
   const base = fixture()

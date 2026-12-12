@@ -199,7 +199,6 @@ async function scenario(name: string, targets: number[], selectedCount: number, 
 }
 
 try {
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some(plugin => plugin.id === "context-manager" && plugin.state.status === "active"), "plugin activation")
   await scenario("DEFAULT", [4000, 5000, 2000, 6000, 7000], 3)
   await scenario("STRICT", [4000, 6000, 2000, 6000, 7000], 3)
   await scenario("FALLBACK", [4000, 5000], 2, 10000, true)
@@ -211,7 +210,6 @@ try {
   }
   await writeFile(test.configPath, JSON.stringify(zero, null, 2))
   await test.restart()
-  await test.until(async () => (await test.client.plugin.list({ location: { directory: test.project } })).data.some(plugin => plugin.id === "context-manager" && plugin.state.status === "active"), "configured zero-threshold plugin activation")
   await scenario("ZERO", [4000, 5000, 2000, 6000, 7000], 1, 0)
   passed = true
 } finally {

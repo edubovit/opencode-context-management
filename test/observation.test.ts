@@ -1,28 +1,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import path from "node:path"
-import { setupServer } from "../src/server.ts"
+import { rpcCall as call, serverFixture as setup } from "./server-fixture.ts"
 import { Autocompaction } from "../src/autocompaction.ts"
-import { Storage } from "../src/storage.ts"
-import { KEY } from "../src/config.ts"
+import { KEY, settings } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { emptyPolicy, hash } from "../src/context.ts"
-import { mockContext } from "./host-mock.ts"
 import { nativeFixture, nativeSession } from "./native-fixtures.ts"
 import { remoteHost } from "../src/control.ts"
 import { Controller } from "../src/controller.ts"
-import { settings } from "../src/config.ts"
 import type { OpenCodeClient } from "@opencode/client"
-
-const call = { signal: new AbortController().signal, error: (...args: unknown[]) => { throw new Error(String(args[1])) } }
-async function setup(t: { after(run: () => Promise<void>): void }) {
-  const mock = mockContext(), dir = await mkdtemp(path.join(tmpdir(), "cm-observe-"))
-  const close = await setupServer(mock.context, new Storage("/fixture", dir))
-  t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }) })
-  return { ...mock, close }
-}
 
 test("observation reads running context without initialization, gate validation or writes", async t => {
   const mock = await setup(t), { native } = nativeFixture()
@@ -86,7 +72,7 @@ test("child browser pages direct children, excludes helpers and does not trust c
   assert.deepEqual(mock.state.created, [])
 })
 
-test("read-only remote coalesces snapshots and rejects every mutation without RPC side effects", async t => {
+async function connected(t: Parameters<typeof setup>[0], readOnly: boolean) {
   const mock = await setup(t)
   mock.messages.set("ses_native", nativeFixture().native)
   const calls: string[] = []
@@ -95,8 +81,28 @@ test("read-only remote coalesces snapshots and rejects every mutation without RP
     assert.deepEqual(options.location, { directory: "/fixture" })
     return (mock.rpc as unknown as Record<string, (input: unknown, call: unknown) => Promise<unknown>>)[method](input, call)
   } }) } as unknown as OpenCodeClient
-  const remote = remoteHost(client, "ses_native", true)
+  const remote = remoteHost(client, "ses_native", readOnly)
   const controller = new Controller(remote.host, "ses_native", settings(), remote.artifacts)
+  return { mock, calls, remote, controller }
+}
+
+test("the writable inspector gets history and AUTO state from the same response, with fresh checks for edits", async t => {
+  const { calls, controller, remote, mock } = await connected(t, false)
+  const loaded = await controller.load()
+  assert.deepEqual(calls, ["inspect"])
+  assert.equal(loaded.auto?.strategy, "AUTO_PER_TURN")
+  mock.sessions.get("ses_native")!.metadata![AUTO_KEY] = { strategy: "MANUAL" }
+  assert.equal((await remote.host.auto!.state("ses_native")).strategy, "MANUAL")
+  assert.equal((await controller.load()).auto?.strategy, "MANUAL")
+  calls.length = 0
+  await controller.requireIdle()
+  assert.deepEqual(calls, ["idle"])
+  await remote.close()
+  await assert.rejects(controller.requireIdle(), /not active|closed/)
+})
+
+test("read-only remote coalesces snapshots and rejects every mutation without RPC side effects", async t => {
+  const { mock, calls, controller, remote } = await connected(t, true)
   const loaded = await controller.load()
   assert.deepEqual(calls, ["observe"])
   assert.equal(loaded.idle, true)

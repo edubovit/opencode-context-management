@@ -1,5 +1,6 @@
 import type { Model, ModelChoice, Session } from "./model.ts"
 import type { BudgetReading } from "./budget.ts"
+import type { TokenBasis } from "./tokens.ts"
 
 export const AUTO_KEY = "opencode_context_autocompaction"
 export const STRATEGIES = ["MANUAL", "AUTO_PER_TURN", "AUTO_SESSION"] as const
@@ -10,6 +11,7 @@ export type Pause = {
   tokens: number; threshold: number; inputLimit: number; derived: boolean; message: string
   protectedIDs?: string[]
   accounting?: BudgetReading
+  tokenizer?: TokenBasis
 }
 export type AutoState = { strategy: Strategy; pause?: Pause }
 export type AutoWarning = { sessionID: string; pauseID: string; message: string }

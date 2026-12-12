@@ -4,7 +4,7 @@ import type { ModelChoice } from "./model.ts"
 export class SummaryEditor {
   draft?: string
   private worker: Controller
-  private pending?: Promise<void>
+  private pending?: Promise<unknown>
   private closed = false
   private cancelled = false
   private cleanupNeeded = false
@@ -15,28 +15,25 @@ export class SummaryEditor {
   get text() { return this.draft ?? this.view.text }
 
   async request(instruction: string, model: ModelChoice) {
-    this.available()
-    this.cancelled = false
-    const pending = (async () => {
+    return this.exclusive(async () => {
       await this.owner.checkSnapshot(this.view)
       if (this.cleanupNeeded) { await this.worker.discard(); this.cleanupNeeded = false }
-      if (this.closed || this.cancelled) throw new Error("Summary edit cancelled")
+      this.check()
       const text = await this.worker.rewrite(this.text, instruction, model)
-      if (this.closed || this.cancelled) throw new Error("Summary edit cancelled")
+      this.check()
       this.draft = text
-    })()
-    this.pending = pending
-    try { await pending } finally { this.pending = undefined }
+    })
   }
 
   async apply(text = this.draft) {
-    this.available()
-    if (text === undefined) throw new Error("No summary changes to apply")
-    this.view = await this.owner.editSummary(this.view, text, () => { if (this.closed) throw new Error("Summary edit cancelled") })
-    this.draft = undefined
-    this.cleanupNeeded = true
-    try { await this.worker.discard(); this.cleanupNeeded = false }
-    catch { return "Summary updated, but edit dialogue cleanup failed. Close the reader to retry cleanup." }
+    return this.exclusive(async () => {
+      if (text === undefined) throw new Error("No summary changes to apply")
+      this.view = await this.owner.editSummary(this.view, text, () => this.check())
+      this.draft = undefined
+      this.cleanupNeeded = true
+      try { await this.worker.discard(); this.cleanupNeeded = false }
+      catch { return "Summary updated, but edit dialogue cleanup failed. Close the reader to retry cleanup." }
+    })
   }
 
   async cancel() { this.cancelled = true; await this.worker.cancel() }
@@ -48,8 +45,16 @@ export class SummaryEditor {
     await this.worker.dispose()
   }
 
-  private available() {
+  private check() {
+    if (this.closed || this.cancelled) throw new Error("Summary edit cancelled")
+  }
+
+  private async exclusive<T>(work: () => Promise<T>) {
     if (this.closed) throw new Error("Summary reader is closed")
-    if (this.pending) throw new Error("Wait for the summary edit request")
+    if (this.pending) throw new Error("Wait for the current summary edit to finish")
+    this.cancelled = false
+    const pending = Promise.resolve().then(work)
+    this.pending = pending
+    try { return await pending } finally { this.pending = undefined }
   }
 }

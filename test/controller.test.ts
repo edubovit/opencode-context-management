@@ -2,13 +2,64 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { Controller } from "../src/controller.ts"
-import { settings } from "../src/config.ts"
+import { KEY, settings } from "../src/config.ts"
 import { operation, readPolicy } from "../src/context.ts"
 import { applySummary } from "./fixtures.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 import { sessionView, transcriptView } from "../src/normalize.ts"
 import { setupController as setup } from "./controller-fixture.ts"
 import { deferred } from "./async.ts"
+
+test("out-of-order disjoint pruning skips ineffective ranges and restores exactly the layers it added", async t => {
+  const { data, controller } = await setup(t, 6)
+  const ids = (await controller.load()).blocks.map(block => block.sourceIDs)
+  await controller.prune(ids[2], { reasoning: true })
+  const before = await controller.load()
+  await controller.pruneRanges([ids[5], ids[2], ids[0]], { reasoning: true })
+  const after = await controller.load()
+  assert.deepEqual(after.policy.operations.slice(1).map(op => op.sourceIDs), [ids[0], ids[5]])
+  assert.deepEqual(after.blocks.slice(1, 5), before.blocks.slice(1, 5))
+  await controller.restoreRanges([ids[0], ids[5]])
+  assert.deepEqual((await controller.load()).blocks, before.blocks)
+  assert.deepEqual(data.calls, [])
+})
+
+for (const stage of ["selection", "application"]) test(`cancelling during ${stage} prevents the write`, async t => {
+  const { data, controller, host } = await setup(t)
+  const initial = await controller.load()
+  const read = host.messages
+  const entered = deferred(), release = deferred()
+  host.messages = async id => { entered.resolve(); await release.promise; return read(id) }
+  const pending = stage === "selection" ? controller.deleteRanges([initial.blocks[0].sourceIDs]) : controller.applyOperations([operation("prune-reason", initial.blocks)], {
+    revision: initial.policy.revision, fingerprint: initial.fingerprint,
+  })
+  await entered.promise
+  await controller.cancel()
+  release.resolve()
+  await assert.rejects(pending, /cancelled/)
+  assert.equal(readPolicy(data.session).revision, 0)
+})
+
+test("a same-revision policy change at the last controller read cannot be overwritten", async t => {
+  const { data, controller, ids, host } = await setup(t)
+  await controller.prune(ids, { reasoning: true })
+  const loaded = await controller.load()
+  const read = host.session
+  let reads = 0
+  host.session = async id => {
+    if (++reads === 2) {
+      const current = readPolicy(data.session)
+      current.operations[0].id = "independent-layer"
+      data.session.metadata![KEY] = current
+    }
+    return read(id)
+  }
+  const next = operation("delete", [loaded.blocks[1]])
+  await assert.rejects(controller.applyOperations([next], { revision: 1, fingerprint: loaded.fingerprint }), /changed/)
+  const saved = readPolicy(data.session)
+  assert.equal(saved.revision, 1)
+  assert.equal(saved.operations[0].id, "independent-layer")
+})
 
 test("checked pruning preserves metadata/transcript, rejects no-ops and exports effective context", async t => {
   const { data, controller, ids } = await setup(t)
@@ -105,7 +156,7 @@ for (const change of ["busy", "source", "revert"] as const) test(`summary commit
   if (change === "busy") data.idle = false
   if (change === "source") data.messages[0].parts = []
   if (change === "revert") data.session.revert = { messageID: ids[0] }
-  await assert.rejects(applySummary(controller, draft), /idle|changed|undo\/unrevert/)
+  await assert.rejects(applySummary(controller, draft), /idle|changed|Undo is pending/)
   assert.equal(readPolicy(data.session).revision, 0)
 })
 
@@ -120,7 +171,7 @@ test("revert appearing at the final write check cannot slip through an earlier v
     if (++reads === 2) data.session.revert = { messageID: ids[0] }
     return read(...args)
   }
-  await assert.rejects(controller.applyOperations([op], plan), /undo\/unrevert/)
+  await assert.rejects(controller.applyOperations([op], plan), /Undo is pending.*\/redo/)
   assert.equal(readPolicy(data.session).revision, 0)
 })
 

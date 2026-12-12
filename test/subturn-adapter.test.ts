@@ -136,6 +136,24 @@ test("real adapter preserves latest unrelated metadata and optional unchecked in
   assert.equal(historyHash(await f.adapter.host.messages(session.id)), historyHash(raw))
 })
 
+test("saving a strategy cannot replace the ledger with a stale copy", async t => {
+  const f = await fixture(t)
+  const session = f.sessions.get("ses_native")!
+  const original = emptyPolicy(session.id)
+  session.metadata![KEY] = original
+  const concurrent = { ...original, epoch: "reconciled" }
+  const auto = new Autocompaction(f.adapter.host, f.config, f.store)
+  t.after(() => auto.close())
+  const update = f.adapter.host.update
+  f.adapter.host.update = async (...args) => {
+    session.metadata![KEY] = concurrent
+    await update(...args)
+  }
+  await auto.command(session.id, { action: "strategy", strategy: "MANUAL" })
+  assert.deepEqual(readPolicy(session), concurrent)
+  assert.deepEqual(session.metadata![AUTO_KEY], { strategy: "MANUAL" })
+})
+
 test("remote adapter rechecks local authority after location lookup without sending callback fields", async () => {
   let release!: () => void
   const barrier = new Promise<void>(resolve => { release = resolve })

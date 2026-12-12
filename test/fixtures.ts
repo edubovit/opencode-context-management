@@ -58,7 +58,7 @@ export function fixtureHost() {
     session: async () => structuredClone(data.session),
     messages: async (id) => structuredClone(id === data.session.id ? data.messages : data.conversations.get(id) ?? []),
     idle: async () => data.idle,
-    update: async (_id, metadata) => { data.session.metadata = structuredClone(metadata) },
+    update: async (_id, metadata) => { data.session.metadata = structuredClone({ ...data.session.metadata, ...metadata }) },
     models: async () => [data.model],
     configured: async () => data.enabled,
     createJob: async () => {

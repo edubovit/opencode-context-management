@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
 import { remoteHost } from "../src/control.ts"
+import { Controller } from "../src/controller.ts"
 import { VERSION } from "../src/config.ts"
 import { fixture } from "./host-fixture.ts"
 
@@ -56,6 +57,11 @@ try {
         assert.equal(pause.inputLimit, 12000)
         assert.equal(pause.threshold, 10000)
         assert.ok(pause.tokens > pause.inputLimit && pause.tokens < 166000)
+        const inspector = new Controller(remote.host, session.id, (await remote.load()).settings, remote.artifacts)
+        const held = await inspector.load()
+        assert.equal(held.session.model?.id, selected)
+        assert.equal(held.tokenizer.modelID, actual)
+        await inspector.dispose()
         assert.equal(test.requests.length, before)
         await remote.host.auto!.command(session.id, { action: "abort", pauseID: pause.id })
         await wait()

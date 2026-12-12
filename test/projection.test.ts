@@ -129,6 +129,8 @@ test("projection rejects role drift, unknown calls, duplicate results and missin
   assert.throws(() => apply("prune-reason", request.map((message) => message.id === "msg_assistant" ? Message.make({ id: message.id, role: "user", content: "Wrong role" }) : message)), /Request role/)
   assert.throws(() => apply("prune-reason", request.map((message) => message.role === "assistant" ? Message.make({ ...message, content: [...message.content, ToolCallPart.make({ id: "unknown", name: "unknown", input: {} })] }) : message)), /unexpected tool call/)
   assert.throws(() => apply("tool-prune-all", [...request, request[3]]), /Duplicate selected/)
+  assert.throws(() => apply("delete", [request[3], ...request]), /result|pair/)
+  assert.throws(() => apply("delete", [...request, { ...request[3], id: "unknown_wrapper" }]), /result|pair/)
   for (const role of ["tool", "assistant"]) assert.throws(() => apply("tool-prune-all", request.filter((message) => message.role !== role)), /absent/)
   assert.throws(() => apply("tool-prune-all", [...request.slice(0, 3), Message.tool({ id: "call_fixture", name: "wrong", result: "output" }), request[4]]), /identity/)
 })
@@ -155,6 +157,15 @@ test("interrupted reasoning without a message error is not mistaken for removabl
   request[2] = Message.make({ ...request[2], content: [{ type: "text", text: reasoning.text }, ...request[2].content.slice(1)] })
   for (const mode of ["prune-reason", "tool-delete"] as const) assert.ok(JSON.stringify(apply(mode)).includes("REASON"))
   assert.ok(JSON.stringify(apply("tool-prune-all")).includes("REASON"))
+})
+
+test("deletion preserves an independent incoming tool pair that reuses a call ID", () => {
+  const { request, apply, tool } = fixture()
+  const unrelated = [
+    Message.make({ id: "other", role: "assistant", content: [ToolCallPart.make({ id: tool.id, name: "unrelated", input: {} })] }),
+    Message.tool({ id: tool.id, name: "unrelated", result: "preserve" }),
+  ]
+  assert.deepEqual(apply("delete", [...request, ...unrelated]), [request[0], request[4], ...unrelated])
 })
 
 test("hook and constructor metadata are guarded, removed on all-output pruning and restored from the current input", () => {

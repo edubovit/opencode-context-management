@@ -1,4 +1,5 @@
 import { contentTokens } from "./metrics.ts"
+import { terminalToolBatch } from "./blocks.ts"
 import type { Envelope } from "./model.ts"
 import type { TokenBasis } from "./tokens.ts"
 
@@ -14,11 +15,10 @@ export function planSubturns(messages: Envelope[], requested: number, basis: Tok
     if (info.kind === "compaction") throw new Error("Cannot split a source containing a native checkpoint or compaction")
     if (info.kind === "shell" && (info.role !== "assistant" || info.shell?.settled !== true))
       throw new Error("Cannot split a source containing an unsettled shell")
-    const tools = parts.filter(part => part.type === "tool")
-    if (tools.some(part => part.state.status !== "completed" && part.state.status !== "error"))
+    if (parts.some(part => part.type === "tool" && part.state.status !== "completed" && part.state.status !== "error"))
       throw new Error("Cannot split a source containing pending or running tool calls")
     prefix.push(prefix[index] + contentTokens([message], basis))
-    if (index < messages.length - 1 && info.kind === "assistant" && info.role === "assistant" && info.time.completed !== undefined && tools.length)
+    if (index < messages.length - 1 && terminalToolBatch(message))
       boundaries.push(index + 1)
   }
 

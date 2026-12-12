@@ -1,10 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import path from "node:path"
-import { setupServer } from "../src/server.ts"
-import { Storage } from "../src/storage.ts"
+import { rpcCall as call, serverFixture as setup } from "./server-fixture.ts"
 import { AGENT, EDIT_AGENT, KEY } from "../src/config.ts"
 import { activeMessages, append, emptyPolicy, historyHash, operation, project, readPolicy } from "../src/context.ts"
 import { rememberPolicy } from "../src/revert.ts"
@@ -18,18 +14,6 @@ import { pruneRule } from "./fixtures.ts"
 import { Autocompaction } from "../src/autocompaction.ts"
 import { tokenCount } from "../src/tokens.ts"
 import { deferred } from "./async.ts"
-
-const call = { signal: new AbortController().signal, error: (...args: unknown[]) => { throw new Error(String(args[1])) } }
-
-async function setup(t: { after(run: () => Promise<void>): void }, configure?: (mock: ReturnType<typeof mockContext>) => void) {
-  const dir = await mkdtemp(path.join(tmpdir(), "cm-native-server-"))
-  const mock = mockContext()
-  configure?.(mock)
-  const store = new Storage("/fixture", dir)
-  const close = await setupServer(mock.context, store)
-  t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }) })
-  return { ...mock, store, close }
-}
 
 test("V2 setup registers tool-denied hidden helpers and separate model request hooks", async (t) => {
   const mock = await setup(t)
@@ -81,6 +65,70 @@ test("fork accounting excludes copied reports until its own request receives usa
   assert.equal(capture?.budget?.reported?.messageID, reply.id)
 })
 
+test("an RPC cancellation during maintenance checks revokes the native write", async t => {
+  const mock = await setup(t)
+  const { session, native } = nativeFixture()
+  mock.messages.set(session.id, native)
+  const raw = transcriptView(session, native)
+  const before = emptyPolicy(session.id)
+  const policy = append(before, operation("prune-reason", project(activeMessages(raw), before)))
+  const controller = new AbortController()
+  const expected = { revision: 0, fingerprint: historyHash(raw) }
+  const update = t.mock.method(mock.context.session, "update")
+  mock.context.session.wait = async () => { controller.abort(new Error("Client disconnected")) }
+  await assert.rejects(mock.rpc.commit({ sessionID: session.id, policy, expected }, { ...call, signal: controller.signal }), /disconnected/)
+  assert.equal(update.mock.callCount(), 0)
+  assert.deepEqual(readPolicy(mock.sessions.get(session.id)!), before)
+})
+
+test("an unexpectedly ended event stream revokes new work even without an exception", async t => {
+  const end = deferred()
+  const logger = t.mock.method(console, "error", () => {})
+  const mock = await setup(t, mock => {
+    Object.assign(mock.context.event, { async *subscribe() { await end.promise } })
+  })
+  end.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await assert.rejects(mock.rpc.createJob({ sessionID: "ses_native", purpose: "summary" }, call), /unloaded|closed/)
+  assert.deepEqual(mock.state.created, [])
+  assert.ok(logger.mock.calls.some(entry => String(entry.arguments[0]).includes("event stream")))
+  const child = { ...mock.sessions.get("ses_native")!, id: "ses_child", parentID: "ses_native" }
+  mock.sessions.set(child.id, child)
+  await assert.rejects(mock.hooks.get("generate")!({
+    sessionID: child.id, model: child.model, agent: "build", messages: [], system: [], tools: {}, options: {},
+  }), /unloaded|closed/)
+  assert.equal(child.metadata?.[KEY], undefined)
+})
+
+for (const reason of ["abort", "stream loss"] as const) test(`${reason} during helper preflight prevents prompt admission`, async t => {
+  const end = deferred(), stopped = deferred(), entered = deferred(), release = deferred()
+  t.mock.method(console, "error", () => { stopped.resolve() })
+  const mock = await setup(t, mock => {
+    if (reason === "stream loss") Object.assign(mock.context.event, {
+      async *subscribe() { await end.promise; throw new Error("Connection lost") },
+    })
+  })
+  const sessionID = "ses_native"
+  const jobID = await mock.rpc.createJob({ sessionID, purpose: "edit" }, call)
+  assert.ok(typeof jobID === "string")
+  const input = { sessionID, jobID }
+  const { model, session } = mock.context
+  if (reason === "abort") {
+    const list = model.list
+    model.list = async () => { entered.resolve(); await release.promise; return list() }
+  } else {
+    session.switchModel = async () => { entered.resolve(); await release.promise }
+  }
+  const pending = mock.rpc.generate({ ...input, model: { providerID: "fixture", modelID: "model" }, text: "Must not run", purpose: "edit" }, call)
+  await entered.promise
+  try {
+    if (reason === "abort") await mock.rpc.abortJob(input, call)
+    else { end.resolve(); await stopped.promise }
+  } finally { release.resolve() }
+  await assert.rejects(pending, /cancelled|unloaded/)
+  assert.deepEqual(mock.state.prompts, [])
+})
+
 for (const stage of ["route lookup", "budget write", "capture write"] as const) test(`Stop during ${stage} cannot overwrite the next request`, async t => {
   const sessionID = "ses_native"
   const entered = deferred(), release = deferred(), stop = deferred(), stopped = deferred()
@@ -93,11 +141,13 @@ for (const stage of ["route lookup", "budget write", "capture write"] as const) 
   }
   const mock = await setup(t, mock => {
     mock.sessions.get(sessionID)!.time.busy = 200
+    const subscribe = mock.context.event.subscribe
     Object.assign(mock.context.event, {
-      async *subscribe() {
+      async *subscribe(options: Parameters<typeof mock.context.event.subscribe>[0]) {
         await stop.promise
         yield { type: "session.execution.interrupted", created: 201, data: { sessionID, reason: "user" } }
         stopped.resolve()
+        yield* subscribe(options)
       },
     })
   })
@@ -137,11 +187,13 @@ test("a delayed terminal event for a previous execution cannot cancel a new prim
   const deliver = deferred(), consumed = deferred()
   const mock = await setup(t, mock => {
     mock.sessions.get(sessionID)!.time.busy = 200
+    const subscribe = mock.context.event.subscribe
     Object.assign(mock.context.event, {
-      async *subscribe() {
+      async *subscribe(options: Parameters<typeof mock.context.event.subscribe>[0]) {
         await deliver.promise
         yield { type: "session.execution.succeeded", created: 199, data: { sessionID } }
         consumed.resolve()
+        yield* subscribe(options)
       },
     })
   })
@@ -265,6 +317,25 @@ test("RPC commits combined pruning while retaining failed-attempt reasoning", as
   const effective = project(activeMessages(raw), readPolicy(session))
   assert.ok(effective[0].reasonPruned)
   assert.ok(effective[0].messages.some((message) => message.parts.some((part) => part.type === "reasoning")))
+})
+
+test("an inspection uses one verified native history and a refresh reads appended work", async t => {
+  const mock = await setup(t)
+  const { session, native } = nativeFixture()
+  mock.messages.set(session.id, native)
+  const raw = transcriptView(session, native)
+  const empty = emptyPolicy(session.id)
+  const op = operation("prune-reason", [project(activeMessages(raw), empty)[0]])
+  mock.sessions.get(session.id)!.metadata = { [KEY]: rememberPolicy(raw, append(empty, op)) }
+  const reads = t.mock.method(mock.context.session, "context")
+  for (const text of ["First", "Second"]) {
+    native.push({ id: `msg_${text}`, type: "user", text, time: { created: native.length + 100 } })
+    const snapshot = await mock.rpc.inspect({ sessionID: session.id }, call)
+    assert.ok("messages" in snapshot)
+    assert.equal(snapshot.messages.at(-1)?.info.id, `msg_${text}`)
+    assert.equal(readPolicy(snapshot.session).revision, 1)
+  }
+  assert.equal(reads.mock.callCount(), 2)
 })
 
 test("inspection carries replay retention facts without a blocked-turn diagnostic", async (t) => {
@@ -397,8 +468,8 @@ test("native undo prevents helper creation and further prompts while allowing cl
   assert.equal(typeof jobID, "string")
   if (typeof jobID !== "string") throw new Error("Missing helper")
   mock.sessions.get(sessionID)!.revert = { messageID: "msg_u0" }
-  await assert.rejects(mock.rpc.createJob({ sessionID, purpose: "summary" }, call), /undo\/unrevert/)
-  await assert.rejects(mock.rpc.generate({ sessionID, jobID, purpose: "summary", text: "Review", model: { providerID: "fixture", modelID: "model" } }, call), /undo\/unrevert/)
+  await assert.rejects(mock.rpc.createJob({ sessionID, purpose: "summary" }, call), /Undo is pending/)
+  await assert.rejects(mock.rpc.generate({ sessionID, jobID, purpose: "summary", text: "Review", model: { providerID: "fixture", modelID: "model" } }, call), /Undo is pending/)
   assert.equal(mock.state.created.length, 1)
   assert.equal(mock.state.prompts.length, 0)
   await mock.rpc.removeJob({ sessionID, jobID }, call)

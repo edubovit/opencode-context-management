@@ -1,4 +1,4 @@
-import { select, type Block } from "./context.ts"
+import { select, type Block } from "./blocks.ts"
 import { sameIDs } from "./fingerprint.ts"
 
 export type Range = { start: number; end: number }
@@ -46,26 +46,27 @@ export function rangeIDs(blocks: Block[], selection: Selection) {
   return selection.ranges.map((range) => select(blocks, range.start, range.end).flatMap((block) => block.sourceIDs))
 }
 
+function locate(blocks: Block[], ids: string[]): Range | undefined {
+  const start = blocks.findIndex(block => block.sourceIDs[0] === ids[0])
+  const end = blocks.findIndex(block => block.sourceIDs.at(-1) === ids.at(-1))
+  if (start < 0 || end < start || !sameIDs(blocks.slice(start, end + 1).flatMap(block => block.sourceIDs), ids)) return
+  return { start, end }
+}
+
 export function resolveRanges(blocks: Block[], ranges: string[][]) {
   if (!ranges.length) throw new Error("Select at least one range")
   const occupied = new Set<string>()
   return ranges.map((ids) => {
-    const start = blocks.findIndex((block) => block.sourceIDs[0] === ids[0])
-    const end = blocks.findIndex((block) => block.sourceIDs.at(-1) === ids.at(-1))
-    const chosen = select(blocks, start, end)
-    if (!sameIDs(chosen.flatMap((block) => block.sourceIDs), ids)) throw new Error("Selection changed; refresh and select again")
+    const range = locate(blocks, ids)
+    if (!range) throw new Error("Selection changed; refresh and select again")
     for (const id of ids) {
       if (occupied.has(id)) throw new Error("Selected ranges overlap")
       occupied.add(id)
     }
-    return { start, chosen }
-  }).sort((a, b) => a.start - b.start).map((range) => range.chosen)
+    return range
+  }).sort((a, b) => a.start - b.start).map(range => blocks.slice(range.start, range.end + 1))
 }
 
 export function anchorRanges(blocks: Block[], ranges: string[][]): Selection {
-  return { ranges: ranges.flatMap((ids) => {
-    const start = blocks.findIndex((block) => block.sourceIDs[0] === ids[0])
-    const end = blocks.findIndex((block) => block.sourceIDs.at(-1) === ids.at(-1))
-    return start >= 0 && end >= start ? [{ start, end }] : []
-  }) }
+  return { ranges: ranges.flatMap(ids => locate(blocks, ids) ?? []) }
 }

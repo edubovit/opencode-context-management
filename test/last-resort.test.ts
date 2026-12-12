@@ -148,3 +148,55 @@ test("chunking preserves all Unicode text; bounded last-resort jobs are separate
   assert.ok(data.calls.every((call) => call.text.includes("LAST-RESORT PREFIX SUMMARY")))
   await worker.dispose()
 })
+
+test("last-resort chunks recheck the token budget after backing off a split surrogate pair", () => {
+  // A partial emoji encodes as another replacement character. Removing it can increase the token count.
+  const text = "�".repeat(2047) + "😀" + " a".repeat(1023) + "x"
+  const chunks = splitText(text, 256, FALLBACK_BASIS)
+  assert.equal(chunks.join(""), text)
+  for (const chunk of chunks) {
+    assert.ok(tokenCount(chunk) <= 256)
+    assert.doesNotThrow(() => encodeURIComponent(chunk))
+  }
+  assert.deepEqual(splitText("\ud800x", 1, FALLBACK_BASIS), ["\ud800", "x"])
+  assert.throws(() => splitText("🧭", 1, FALLBACK_BASIS), /Cannot fit a Unicode character/)
+})
+
+test("last-resort splitting keeps existing boundaries even for non-monotone prefix counts", () => {
+  assert.deepEqual(splitText("Hello, world!\nHow are you?\n", 3, FALLBACK_BASIS), ["Hello, wor", "ld!\nHow", " are you?\n"])
+  const spaces = " ".repeat(128)
+  assert.deepEqual(splitText(spaces, 1, FALLBACK_BASIS), [spaces])
+  assert.deepEqual(splitText(" a".repeat(65), 1, FALLBACK_BASIS), Array(65).fill(" a"))
+})
+
+test("last resort rejects an oversized round before starting helpers and permits a 64th request for the merge", async () => {
+  const { data, host } = fixtureHost()
+  data.model.limit = { context: 5500, input: 4500, output: 1000 }
+  const worker = new LastResort(host, data.session.id, settings({ autocompaction: { estimateMultiplier: 1 } }))
+  const choice = { providerID: "test", modelID: "model" }
+  const first = data.messages[0]
+  const part = first.parts[0]
+  assert.ok(part.type === "text")
+  part.text = " a".repeat(70000)
+  await assert.rejects(worker.summarize(turns([first]), choice), /64-request allowance/)
+  assert.equal(data.jobs, 0)
+
+  part.text = " a".repeat(65000)
+  assert.equal(await worker.summarize(turns([first]), choice), "summary")
+  assert.equal(data.jobs, 64)
+  assert.equal(data.removed.length, 64)
+  assert.match(data.calls[63].text, /\[Chronological chunk 63\/63\]/)
+  await worker.dispose()
+})
+
+test("last resort discards an answer if cancelled while the final helper is being removed", async () => {
+  const { data, host } = fixtureHost()
+  const worker = new LastResort(host, data.session.id, settings())
+  const remove = host.remove
+  host.remove = async id => {
+    await worker.cancel()
+    await remove(id)
+  }
+  await assert.rejects(worker.summarize(turns(data.messages), { providerID: "test", modelID: "model" }), /cancelled/)
+  assert.deepEqual(data.removed, ["job_1"])
+})

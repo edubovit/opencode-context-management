@@ -32,12 +32,10 @@ const send = async (controller: Controller, text: string) => {
   const info = await test.client.session.get({ sessionID: controller.sessionID })
   assert.equal(info.outcome, "succeeded", JSON.stringify(await test.client.session.context({ sessionID: controller.sessionID })))
 }
-const waitForPlugin = (directory: string) => test.until(async () => {
-  const list = await test.client.plugin.list({ location: { directory } })
-  const item = list.data.find((item) => item.id === "context-manager")
-  if (item?.state.status === "failed") throw new Error(item.state.error)
-  return item?.state.status === "active" && item.features.tui
-}, "production plugin loading at the session location")
+const waitForPlugin = async (directory: string) => {
+  const plugin = await test.waitForPlugin("context-manager", directory)
+  assert.ok(plugin.features.tui, "The active plugin must expose its terminal entrypoint")
+}
 try {
   await waitForPlugin(test.project)
   checks.push("production V2 server and automatic TUI discovery")

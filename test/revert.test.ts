@@ -8,6 +8,7 @@ import { nativeFixture } from "./native-fixtures.ts"
 import { KEY } from "../src/config.ts"
 import { pluginHost } from "../src/host.ts"
 import { mockContext } from "./host-mock.ts"
+import { pruneRule } from "./fixtures.ts"
 
 function fixture() {
   const data = nativeFixture()
@@ -87,6 +88,34 @@ test("nested revised summaries and pruning retain only complete earlier layers a
   policy = append(policy, operation("expand", [blocks[0]]))
   const incoming = f.canonical.slice(0, f.canonical.findIndex((message) => message.id === "msg_u2"))
   assert.deepEqual(projectRequest(native, raw, incoming, policy), incoming)
+})
+
+for (const boundary of ["msg_u2", "msg_a2"]) test(`committed revert at ${boundary} after restoring a large-output prune preserves earlier layers`, () => {
+  const f = fixture()
+  f.save(operation("tool-prune", f.blocks(), pruneRule({ threshold: 200, head: 10, tail: 10 })))
+  f.save(operation("expand", f.blocks().slice(-1)))
+  const native = f.native.slice(0, f.native.findIndex(message => message.id === boundary))
+  const raw = transcriptView(f.session, native)
+  const cold = revertPolicy(raw, JSON.parse(JSON.stringify(f.policy)))
+  assert.deepEqual(cold, revertPolicy(f.raw, f.policy, boundary))
+  const blocks = project(activeMessages(raw), cold)
+  assert.equal(blocks.length, boundary === "msg_u2" ? 2 : 3)
+  for (const block of blocks.slice(0, 2)) assert.match(JSON.stringify(block.messages), /middle omitted/)
+  const incoming = f.canonical.slice(0, f.canonical.findIndex(message => message.id === boundary))
+  assert.deepEqual(projectRequest(native, raw, incoming, append(cold, operation("expand", blocks))), incoming)
+})
+
+test("a missing suffix cannot bypass a known newer pruning layer", () => {
+  const f = fixture()
+  const first = { ...operation("tool-prune", f.blocks(), pruneRule({ threshold: 200, head: 10, tail: 10 })), pruneReason: true as const }
+  f.save(first)
+  f.save(operation("tool-prune-all", f.blocks().slice(-1)))
+  f.save(operation("expand", f.blocks().slice(-1)))
+  const forged = structuredClone(f.policy)
+  forged.operations.at(-1)!.pruneTargets![0].operationID = first.id
+  const raw = f.raw.slice(0, f.raw.findIndex(message => message.info.id === "msg_u2"))
+  assert.throws(() => revertPolicy(f.raw, forged, "msg_u2"), /pruning layer/)
+  assert.throws(() => revertPolicy(raw, forged), /pruning layer/)
 })
 
 for (const mode of ["brief", "delete", "tool-prune-all"] as const) test(`already restored ${mode} does not leave stale replay references after revert`, () => {

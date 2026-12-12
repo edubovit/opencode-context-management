@@ -1,5 +1,5 @@
 import { Controller, type Draft, type Loaded } from "./controller.ts"
-import type { ModelChoice } from "./model.ts"
+import { requireNoUndo, type ModelChoice } from "./model.ts"
 import { resolveRanges } from "./ranges.ts"
 import type { Isolation } from "./compaction.ts"
 import type { SummaryReview } from "./summarize.ts"
@@ -26,6 +26,11 @@ export class SummaryBatch {
   constructor(private readonly owner: Controller) {}
 
   get snapshot() { return this.frozen }
+
+  private running(entry: BatchEntry, attempt: number) {
+    return !this.closed && !this.cancelled && entry.status === "running" && entry.attempt === attempt
+  }
+
   async pollProgress() {
     if (this.polling || this.closed || this.cancelled) return
     this.polling = true
@@ -34,12 +39,11 @@ export class SummaryBatch {
         const attempt = entry.attempt
         try {
           const progress = await entry.worker.summaryProgress()
-          if (this.closed || this.cancelled || entry.status !== "running" || entry.attempt !== attempt) return
+          if (!this.running(entry, attempt)) return
           entry.progress = progress
           entry.progressUnavailable = false
         } catch {
-          if (this.closed || this.cancelled || entry.status !== "running" || entry.attempt !== attempt) return
-          entry.progressUnavailable = true
+          if (this.running(entry, attempt)) entry.progressUnavailable = true
         }
       }))
     } finally { this.polling = false }
@@ -54,7 +58,7 @@ export class SummaryBatch {
       }
       await this.owner.requireIdle()
       const frozen = structuredClone(await this.owner.load())
-      if (frozen.session.revert) throw new Error("Finish OpenCode's undo/unrevert before creating context operations")
+      requireNoUndo(frozen.session)
       const selected = resolveRanges(frozen.blocks, ranges)
       const choice = override ?? this.owner.defaultModel(frozen)
       if (!choice) throw new Error("Choose a compaction model first")
@@ -98,7 +102,7 @@ export class SummaryBatch {
           await entry.worker.discard()
           if (this.closed || this.cancelled) throw new Error("Summary cancelled")
           entry.draft = await entry.worker.summarize(this.mode, entry.ids, entry.choice, this.frozen, this.isolation, reason => {
-            if (this.closed || this.cancelled || entry.attempt !== attempt || entry.status !== "running") return
+            if (!this.running(entry, attempt)) return
             entry.review = reason
             onChange()
           })
@@ -152,6 +156,7 @@ export class SummaryBatch {
     const results = await Promise.allSettled(this.entries.map((entry) => entry.worker.dispose()))
     if (results.some((result) => result.status === "rejected")) throw new Error("Some temporary conversations could not be deleted")
     this.entries = []
+    this.frozen = undefined
   }
 
   private expected() {

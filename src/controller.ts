@@ -1,6 +1,8 @@
-import { effectiveMessages, type Model, type ModelChoice, type Session } from "./model.ts"
+import { effectiveMessages, requireNoUndo, type Model, type ModelChoice, type Session } from "./model.ts"
 import { KEY, type Settings } from "./config.ts"
-import { append, hash, historyHash, activeMessages, operation, project, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
+import { Replay, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
+import { requireSiblings } from "./operations.ts"
+import { pruneBlocks } from "./pruning.ts"
 import { validatePruning, type Isolation, type Pruning } from "./compaction.ts"
 import { generateSummary, inputEstimate, summaryEditPrompt, SUMMARIZER_SYSTEM, type SummaryReview } from "./summarize.ts"
 import type { Artifacts, RuntimeCapture } from "./storage.ts"
@@ -12,7 +14,7 @@ import { resolveRanges } from "./ranges.ts"
 import { revertPolicy } from "./revert.ts"
 import type { AutoState, Expected } from "./auto-state.ts"
 import { summaryProgress } from "./summary-progress.ts"
-import type { HelperPurpose, HelperTrigger, Host } from "./host-contract.ts"
+import type { HelperPurpose, HelperTrigger, Host, SessionSnapshot } from "./host-contract.ts"
 
 export type Loaded = { session: Session; raw: Envelope[]; policy: Policy; blocks: Block[]; fingerprint: string; runtime?: RuntimeCapture; models: Model[]; tokenizer: TokenBasis; pruneRule: PruneRule; usage?: ReturnType<typeof lastReportedUsage>; auto?: AutoState; idle?: boolean }
 export type Draft = Expected & { operation: Operation; attempts: number; model: ModelChoice; jobID: string }
@@ -29,13 +31,33 @@ export class Controller {
   private disposed = false
   constructor(readonly host: Host, readonly sessionID: string, readonly config: Settings, readonly storage: Artifacts, private readonly purpose: HelperPurpose = "summary", private readonly trigger: HelperTrigger = "manual") {}
 
+  private async inspect(): Promise<SessionSnapshot> {
+    if (this.host.inspect) return this.host.inspect()
+    const [session, messages, runtime, models, auto, idle] = await Promise.all([
+      this.host.session(this.sessionID), this.host.messages(this.sessionID), this.storage.capture(this.sessionID),
+      this.host.models(), this.host.auto?.state(this.sessionID), this.host.readOnly ? this.host.idle(this.sessionID) : undefined,
+    ])
+    return { session, messages, runtime, models, auto, idle }
+  }
+
   async load(): Promise<Loaded> {
-    const [session, raw, runtime, models, auto, idle] = await Promise.all([this.host.session(this.sessionID), this.host.messages(this.sessionID), this.storage.capture(this.sessionID), this.host.models(), this.host.auto?.state(this.sessionID), this.host.readOnly ? this.host.idle(this.sessionID) : undefined])
-    const policy = session.revert ? revertPolicy(raw, readPolicy(session), session.revert.messageID) : readPolicy(session)
-    const active = sessionModel(session, raw, models)
-    const model = models.find((m) => m.id === active?.modelID && m.providerID === active.providerID)
-    const tokenizer = tokenBasis(active, model, this.config.tokenizer)
-    return { session, raw, policy, blocks: project(activeMessages(raw, session.revert), policy), fingerprint: historyHash(raw), runtime, models, tokenizer, pruneRule: bindPruneRule(this.config.prune, tokenizer), usage: lastReportedUsage(raw), auto, idle }
+    return this.fromSnapshot(await this.inspect())
+  }
+
+  fromSnapshot({ session, messages: raw, runtime, models, auto, idle }: SessionSnapshot): Loaded {
+    const saved = readPolicy(session)
+    const policy = session.revert ? revertPolicy(raw, saved, session.revert.messageID) : saved
+    const tokenizer = auto?.pause?.tokenizer ?? this.mainTokenizer(session, raw, models)
+    return {
+      session, raw, policy, blocks: project(activeMessages(raw, session.revert), policy), fingerprint: historyHash(raw),
+      runtime, models, tokenizer, pruneRule: bindPruneRule(this.config.prune, tokenizer), usage: lastReportedUsage(raw), auto, idle,
+    }
+  }
+
+  private mainTokenizer(session: Session, raw: Envelope[], models: Model[]) {
+    const choice = sessionModel(session, raw, models)
+    const model = models.find(model => model.id === choice?.modelID && model.providerID === choice.providerID)
+    return tokenBasis(choice, model, this.config.tokenizer)
   }
 
   async requireIdle() {
@@ -49,71 +71,61 @@ export class Controller {
     return this.pruneRanges([ids], options)
   }
 
-  async splitTurn(ids: string[], requested: number): Promise<number> {
+  private async selection(ranges: string[][], structural = false) {
+    const check = this.writeGuard()
     await this.requireIdle()
     const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
-    const selected = resolveRanges(loaded.blocks, [ids])[0]
+    check()
+    requireNoUndo(loaded.session)
+    const groups = resolveRanges(loaded.blocks, ranges)
+    if (!structural) this.requireUnprotected(loaded, ranges.flat())
+    return { groups, loaded, expected: { revision: loaded.policy.revision, fingerprint: loaded.fingerprint } }
+  }
+
+  async splitTurn(ids: string[], requested: number): Promise<number> {
+    const { groups: [selected], loaded, expected } = await this.selection([ids], true)
     if (selected.length !== 1) throw new Error("Select exactly one ordinary turn or subturn to split")
     const result = splitOperation(selected[0], requested, loaded.tokenizer, this.config.subturns)
-    await this.applyOperations([result.operation], { revision: loaded.policy.revision, fingerprint: loaded.fingerprint })
+    await this.applyOperations([result.operation], expected)
     return result.parts
   }
 
   async mergeSubturns(ids: string[]): Promise<void> {
-    await this.requireIdle()
-    const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
-    const selected = resolveRanges(loaded.blocks, [ids])[0]
-    const originID = selected[0]?.subturn?.originID
-    if (selected.length < 2 || !originID || selected.some(block => block.kind !== "turn" || block.subturn?.originID !== originID))
-      throw new Error("Select at least two ordinary sibling subturns from the same original USER turn; expand summaries or deleted ranges first")
-    await this.applyOperations([{ ...operation("partition", selected, undefined, loaded.tokenizer), cuts: [] }], { revision: loaded.policy.revision, fingerprint: loaded.fingerprint })
+    const { groups: [selected], loaded, expected } = await this.selection([ids], true)
+    requireSiblings(selected)
+    await this.applyOperations([{ ...operation("partition", selected, undefined, loaded.tokenizer), cuts: [] }], expected)
   }
 
   async pruneRanges(ranges: string[][], options: Pruning = { reasoning: false, tools: "large" }) {
     validatePruning(options)
-    await this.requireIdle()
-    const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
-    const selected = resolveRanges(loaded.blocks, ranges)
-    this.requireUnprotected(loaded, ranges.flat())
+    const { groups, loaded, expected } = await this.selection(ranges)
     const mode = options.tools === "large" ? "tool-prune" : options.tools === "all" ? "tool-prune-all" : options.tools === "delete" ? "tool-delete" : "prune-reason"
-    const visibleHash = (blocks: Block[]) => historyHash(effectiveMessages(blocks.flatMap(block => block.messages)))
-    const before = visibleHash(loaded.blocks)
-    const operations = selected.map((blocks) => ({
-      ...operation(mode, blocks, options.tools === "large" ? loaded.pruneRule : undefined, loaded.tokenizer),
-      ...(options.reasoning && mode !== "prune-reason" ? { pruneReason: true as const } : {}),
-    })).filter((op) => {
-      const after = project(activeMessages(loaded.raw, loaded.session.revert), append(loaded.policy, op))
-      return visibleHash(after) !== before
+    const visibleHash = (blocks: Block[]) => historyHash(effectiveMessages(blockMessages(blocks)))
+    // Ranges are disjoint. Check each local edit instead of replaying the
+    // entire session once for every no-op candidate.
+    const operations = groups.flatMap(blocks => {
+      const op = operation(mode, blocks, options.tools === "large" ? loaded.pruneRule : undefined, loaded.tokenizer)
+      if (options.reasoning && mode !== "prune-reason") op.pruneReason = true
+      return visibleHash(pruneBlocks(blocks, op)) === visibleHash(blocks) ? [] : [op]
     })
     if (!operations.length) throw new Error("No eligible content for the selected pruning modes")
-    await this.applyOperations(operations, { revision: loaded.policy.revision, fingerprint: loaded.fingerprint })
+    await this.applyOperations(operations, expected)
   }
 
   async deleteRanges(ranges: string[][]) {
-    await this.requireIdle()
-    const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
-    const selected = resolveRanges(loaded.blocks, ranges)
-    this.requireUnprotected(loaded, ranges.flat())
-    const operations = selected.filter((blocks) => blocks.some((block) => block.kind !== "deleted"))
+    const { groups, loaded, expected } = await this.selection(ranges)
+    const operations = groups.filter((blocks) => blocks.some((block) => block.kind !== "deleted"))
       .map((blocks) => operation("delete", blocks, undefined, loaded.tokenizer))
     if (!operations.length) throw new Error("Selected ranges are already deleted")
-    await this.applyOperations(operations, { revision: loaded.policy.revision, fingerprint: loaded.fingerprint })
+    await this.applyOperations(operations, expected)
   }
 
   async prepareRestore(ranges: string[][]): Promise<RestorePlan> {
     if (this.job) throw new Error("Apply or discard the summary draft before restoring context")
-    await this.requireIdle()
-    const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
-    const groups = resolveRanges(loaded.blocks, ranges)
-    this.requireUnprotected(loaded, ranges.flat())
+    const { groups, loaded, expected } = await this.selection(ranges)
     const operations = groups.map((blocks) => operation("expand", blocks, undefined, loaded.tokenizer)).filter((op) => op.summaryIDs?.length || op.pruneTargets?.length || op.deletedIDs?.length)
     if (!operations.length) throw new Error("No restorable summaries, pruning or deleted ranges in the selection")
-    return { operations, revision: loaded.policy.revision, fingerprint: loaded.fingerprint }
+    return { operations, ...expected }
   }
 
   async restoreRanges(ranges: string[][]) {
@@ -124,45 +136,60 @@ export class Controller {
   async checkSnapshot(expected: Expected) {
     await this.requireIdle()
     const loaded = await this.load()
-    this.requireNotReverted(loaded.session)
+    requireNoUndo(loaded.session)
     if (loaded.policy.revision !== expected.revision || loaded.fingerprint !== expected.fingerprint)
       throw new Error("Session changed; refresh and select again.")
     return loaded
   }
 
+  private writeGuard(guard?: () => void) {
+    const cancellation = this.cancellation
+    return () => {
+      this.requireOpen()
+      if (this.cancellation !== cancellation) throw new Error("Context operation cancelled")
+      guard?.()
+    }
+  }
+
   async applyOperations(operations: Operation[], expected: Expected, guard?: () => void) {
     if (!operations.length) throw new Error("No operations to apply")
+    const authorize = this.writeGuard(guard)
     const loaded = await this.checkSnapshot(expected)
-    const next = operations.reduce(append, loaded.policy)
-    readPolicy({ id: this.sessionID, metadata: { [KEY]: next } })
-    let checked = loaded.policy
-    let blocks = loaded.blocks
-    for (const op of operations) {
-      if (op.mode === "partition") validatePartition(op, blocks, loaded.tokenizer, this.config.subturns)
-      checked = append(checked, op)
-      blocks = project(activeMessages(loaded.raw, loaded.session.revert), checked)
-    }
+    const pending = { ...loaded.policy, revision: expected.revision + operations.length, operations: [...loaded.policy.operations, ...operations] }
+    const next = readPolicy({ id: this.sessionID, metadata: { [KEY]: pending } })
+    const blocks = this.validateEdits(loaded.raw, next, expected.revision, loaded.tokenizer)
     this.requireUnprotected(loaded, operations.filter(op => op.mode !== "partition").flatMap((op) => op.sourceIDs))
-    await this.save(next, expected, guard)
+    await this.save(loaded, next, authorize)
+    return blocks
+  }
+
+  private validateEdits(raw: Envelope[], next: Policy, revision: number, basis: TokenBasis) {
+    const replay = new Replay(activeMessages(raw), next)
+    for (const [index, op] of next.operations.entries()) {
+      if (index >= revision && op.mode === "partition") validatePartition(op, replay.blocks, basis, this.config.subturns)
+      replay.apply(op)
+    }
+    return replay.blocks
   }
 
   async summary(id: string): Promise<SummaryView> {
     const loaded = await this.load()
     const block = loaded.blocks.find((block) => block.summaryID === id)
     const op = loaded.policy.operations.findLast((op) => op.id === id || (op.mode === "revise" && op.targetID === id))
-    if (!block || op?.summary === undefined) throw new Error("Hover a visible compact/brief summary first")
+    if (!block || op?.summary === undefined) throw new Error("This summary is no longer visible. Refresh and select it again.")
     return { id, text: op.summary, block, revision: loaded.policy.revision, fingerprint: loaded.fingerprint, tokenizer: op.tokenizer }
   }
 
   async editSummary(view: SummaryView, text: string, guard?: () => void) {
     if (!text.trim()) throw new Error("Summary cannot be empty")
+    const authorize = this.writeGuard(guard)
     const loaded = await this.checkSnapshot(view)
     const block = loaded.blocks.find((block) => block.summaryID === view.id)
     if (!block || historyHash(block.messages) !== historyHash(view.block.messages)) throw new Error("Summary changed; reopen it before editing")
     if (text.trim() === view.text) return view
     const op = { ...operation("revise", [block], undefined, view.tokenizer), targetID: view.id, summary: text.trim() }
-    const edited = project(activeMessages(loaded.raw, loaded.session.revert), append(loaded.policy, op)).find((block) => block.summaryID === view.id)!
-    await this.applyOperations([op], view, guard)
+    const blocks = await this.applyOperations([op], view, authorize)
+    const edited = blocks.find(block => block.summaryID === view.id)!
     return { ...view, text: op.summary, block: edited, revision: view.revision + 1 }
   }
 
@@ -185,7 +212,7 @@ export class Controller {
     try {
       await this.requireIdle()
       const loaded = frozen ?? await this.load()
-      this.requireNotReverted(loaded.session)
+      requireNoUndo(loaded.session)
       const selected = resolveRanges(loaded.blocks, [ids])[0]
       this.requireUnprotected(loaded, ids)
       if (!summaryRangeStart(selected)) throw new Error("Summary range must start with a visible user message, settled shell input or verified subturn")
@@ -291,45 +318,31 @@ export class Controller {
     return this.cleanup
   }
 
-  private requireNotReverted(session: Session) {
-    if (session.revert) throw new Error("Finish OpenCode's undo/unrevert before creating context operations")
-  }
-
   private requireOpen() {
     if (this.disposed) throw new Error("Context inspector is closed")
   }
 
   private requireUnprotected(loaded: Loaded, ids: string[]) {
     const pause = loaded.auto?.pause
-    if (pause && ids.some((id) => (pause.protectedIDs ?? [pause.userID]).includes(id))) throw new Error("The entire active USER turn is protected until this run ends")
+    if (pause && ids.some(id => (pause.protectedIDs ?? [pause.userID]).includes(id)))
+      throw new Error("This selection includes protected input. Choose earlier turns or subturns.")
   }
 
-  private async save(next: Policy, expected: Expected, guard?: () => void) {
-    const cancellation = this.cancellation
+  private async save(loaded: Loaded, next: Policy, authorize: () => void) {
     await this.requireIdle()
     const [session, raw] = await Promise.all([this.host.session(this.sessionID), this.host.messages(this.sessionID)])
-    this.requireNotReverted(session)
-    if (readPolicy(session).revision !== expected.revision || historyHash(raw) !== expected.fingerprint)
+    requireNoUndo(session)
+    const { revision } = loaded.policy
+    if (hash(readPolicy(session)) !== hash(loaded.policy) || historyHash(raw) !== loaded.fingerprint)
       throw new Error("Session or policy changed; refresh before applying")
-    const added = next.operations.slice(expected.revision)
-    if (added.some(op => op.mode === "partition")) {
-      const models = await this.host.models()
-      const choice = sessionModel(session, raw, models)
-      const model = models.find(model => model.id === choice?.modelID && model.providerID === choice.providerID)
-      const basis = tokenBasis(choice, model, this.config.tokenizer)
-      let policy = readPolicy(session)
-      for (const op of added) {
-        if (op.mode === "partition") validatePartition(op, project(activeMessages(raw), policy), basis, this.config.subturns)
-        policy = append(policy, op)
-      }
-    }
-    const authorize = () => {
-      this.requireOpen()
-      if (this.cancellation !== cancellation) throw new Error("Context operation cancelled")
-      guard?.()
+    if (next.operations.slice(revision).some(op => op.mode === "partition")) {
+      // The routed model can differ from the session selector. The server
+      // independently verifies the live gate and its pinned basis at admission.
+      const basis = loaded.auto?.pause?.tokenizer ?? this.mainTokenizer(session, raw, await this.host.models())
+      this.validateEdits(raw, next, revision, basis)
     }
     authorize()
-    await this.host.update(this.sessionID, { ...session.metadata, [KEY]: next }, { revision: expected.revision, fingerprint: expected.fingerprint }, authorize)
+    await this.host.update(this.sessionID, { ...session.metadata, [KEY]: next }, { revision, fingerprint: loaded.fingerprint }, authorize)
   }
 }
 

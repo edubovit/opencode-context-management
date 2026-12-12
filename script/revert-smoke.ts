@@ -126,7 +126,6 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
 }
 
 try {
-  await test.until(async () => (await test.client.plugin.list({ location })).data.some((plugin) => plugin.id === "context-manager" && plugin.state.status === "active"), "plugin activation")
   test.respond((wire) => JSON.stringify(wire.messages).includes("<selected_range_") ? `SAVED_SUMMARY_${summary} covers selected facts.` : undefined)
   await probe(await seed("plain"), "plain", 8)
   const empty = await seed("empty-ledger")

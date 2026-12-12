@@ -37,12 +37,14 @@ export function remoteHost(client: OpenCodeClient, sessionID: string, readOnly =
   const host: Host = {
     readOnly,
     auto,
+    inspect: load,
     session: async () => (await load()).session,
     messages: async (id) => { if (id === sessionID) return (await load()).messages; writable(); return call((options) => rpc.jobHistory({ sessionID, jobID: id }, options)) },
     progress: async (jobID) => { writable(); return call((options) => rpc.jobProgress({ sessionID, jobID }, options)) },
     models: async () => (await load()).models,
     idle: async () => readOnly ? (await load() as Observation).idle : call((options) => rpc.idle({ sessionID }, options)),
-    configured: async () => { await load(); return true },
+    // The following idle RPC checks live eligibility at the current location.
+    configured: async () => !closed,
     update: async (_id, metadata, expected, guard) => {
       if (!expected) throw new Error("Missing maintenance source check")
       await auto.commit(sessionID, metadata, expected, guard)

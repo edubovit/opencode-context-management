@@ -47,7 +47,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   test.config.permissions.push({ action: "revert_fixture_write", resource: "*", effect: "allow" })
   await writeFile(test.configPath, JSON.stringify(test.config))
   await test.restart()
-  await test.until(async () => (await test.client.plugin.list({ location })).data.some((entry) => entry.id === "context-manager-revert-test-tools" && entry.state.status === "active"), "file tools active")
+  await test.waitForPlugin("context-manager-revert-test-tools")
   test.respond((wire) => {
     if (JSON.stringify(wire.messages).includes("<selected_range_")) return "SUMMARY_FILE_STEPS"
     const last = wire.messages.findLastIndex((message) => message.role === "user")
@@ -93,7 +93,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
     const view = await explicit.load()
     assert.deepEqual(view.blocks.map((block) => block.kind), at === 2 ? ["brief"] : Array(at).fill("turn"))
     assert.equal(hash((await info(explicit.sessionID)).metadata?.[KEY]), hash(saved[KEY]))
-    if (at === 2) await assert.rejects(explicit.prepareRestore([view.blocks[0].sourceIDs]), /undo\/unrevert/)
+    if (at === 2) await assert.rejects(explicit.prepareRestore([view.blocks[0].sourceIDs]), /Undo is pending.*\/redo/)
   }
   await test.client.session.revert.clear({ sessionID: explicit.sessionID })
   await test.client.session.wait({ sessionID: explicit.sessionID })
@@ -137,7 +137,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   assert.deepEqual(await native(draft.sessionID), ownerHistory)
   assert.equal(requests(draft.sessionID).length, ownerRequests)
   await test.client.session.revert.stage({ sessionID: draft.sessionID, messageID: (await native(draft.sessionID)).filter((message) => message.type === "user")[1].id, files: false })
-  await assert.rejects(applySummary(draft, proposal), /undo\/unrevert/)
+  await assert.rejects(applySummary(draft, proposal), /Undo is pending.*\/redo/)
   await test.client.session.revert.clear({ sessionID: draft.sessionID })
   await test.client.session.wait({ sessionID: draft.sessionID })
   await assert.rejects(applySummary(draft, proposal), /changed/i)

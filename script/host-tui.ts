@@ -12,6 +12,13 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
   const sleep = () => new Promise((resolve) => setTimeout(resolve, 250))
   const keys = async (keys: string) => { child.keys(keys); await sleep() }
   const seen = (text: string) => test.until(async () => (await child.text()).includes(text), `inspector UI: ${text}`)
+  // The ledger can be committed before the inspector finishes its refresh.
+  // Wait for this transition's row and the enabled shortcuts in the same frame.
+  const ready = (row: string, notice: string, reasoningRemoved?: boolean) => test.until(async () => {
+    const frame = await child.text()
+    return frame.includes(row) && frame.includes(notice) && frame.includes("Ctrl+E restore") &&
+      (reasoningRemoved === undefined || frame.includes("reasoning removed") === reasoningRemoved)
+  }, `inspector ready: ${row}, ${notice}`)
   let releaseProgress: (() => void) | undefined
   let releaseReview: (() => void) | undefined
   let completed = false
@@ -42,6 +49,7 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
     await keys(" ")
     await keys("\r")
     await test.until(async () => (await controller.load()).policy.operations.at(-1)?.mode === "prune-reason", "UI reasoning prune")
+    await ready("Turn 1 · USER", "Pruning applied.", true)
     const revision = (await controller.load()).policy.revision
     await keys("\x0f")
     await seen("Search sessions and projects")
@@ -53,7 +61,9 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
     await keys("\r")
     await seen("Turn reader")
     await keys("\x1b")
+    await ready("Turn 1 · USER", "Pruning applied.", true)
     await keys("c")
+    await seen("Compaction configuration")
     await keys("\x1b[H")
     for (let n = 0; n < 4; n++) await keys("\x1b[B")
     await keys(" ")
@@ -80,7 +90,7 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
     releaseReview!()
     await test.until(async () => (await controller.load()).policy.operations.at(-1)?.mode === "compact", "UI summary application")
     test.respond(() => undefined)
-    await seen("Summaries applied automatically")
+    await ready("Turn 1 · SUMMARY", "Summaries applied automatically")
     assert.ok(!(await child.text()).includes("revising:"))
     await keys("\r")
     await seen("Summary reader")
@@ -92,24 +102,30 @@ export async function verifyInspector(test: Awaited<ReturnType<typeof fixture>>,
     assert.equal((await controller.load()).policy.revision, beforeEdit)
     await keys("\x13")
     await test.until(async () => (await controller.load()).policy.operations.at(-1)?.mode === "revise", "UI explicit summary revision")
+    await seen("Summary updated.")
     await keys("\x1b")
+    await ready("Turn 1 · SUMMARY", "Ready.")
     await keys("\x05")
     await test.until(async () => (await controller.load()).policy.operations.at(-1)?.mode === "expand", "UI summary expansion")
+    await ready("Turn 1 · USER", "Selected context layers restored.", true)
     const loaded = await controller.load()
     assert.equal(loaded.blocks[0].reasonPruned, true)
     const beforeRestore = test.requests.length
     await keys("\x05")
     await test.until(async () => !(await controller.load()).blocks[0].reasonPruned, "UI pruning restoration")
+    await ready("Turn 1 · USER", "Selected context layers restored.", false)
     assert.equal(test.requests.length, beforeRestore, "UI pruning restoration must not invoke a model")
     await keys("c")
+    await seen("Compaction configuration")
     await keys("\x1b[H")
     for (let n = 0; n < 6; n++) await keys("\x1b[B")
     await keys(" ")
     await keys("\r")
-    await seen("DELETED")
+    await ready("Turn 1 · DELETED", "Ranges deleted from effective context.")
     await test.until(async () => (await controller.load()).blocks[0].kind === "deleted", "UI range deletion")
     await keys("\x05")
     await test.until(async () => (await controller.load()).blocks[0].kind === "turn", "UI deleted range expansion")
+    await ready("Turn 1 · USER", "Selected context layers restored.", false)
     assert.equal(test.requests.length, beforeRestore, "UI deletion and expansion must not invoke a model")
     child.resize(100, 30)
     await sleep()

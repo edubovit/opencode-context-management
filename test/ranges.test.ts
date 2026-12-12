@@ -47,3 +47,14 @@ test("range labels distinguish every closed range and the open range", () => {
   assert.equal(rangeTag(state, 7, 7), "R3*")
   assert.equal(rangeTag(state, 7, 2), undefined)
 })
+
+test("fractional endpoints and changed interior sources cannot silently select another range", () => {
+  const blocks = turns(messages())
+  for (const cursor of [0.5, 1.5]) {
+    assert.throws(() => pressSpace({ ranges: [], anchor: 0 }, cursor, blocks), /inclusive/)
+  }
+  const ids = blocks.flatMap(block => block.sourceIDs)
+  blocks[1].sourceIDs = ["replacement"]
+  assert.deepEqual(anchorRanges(blocks, [ids]), { ranges: [] })
+  assert.throws(() => resolveRanges(blocks, [ids]), /changed/)
+})

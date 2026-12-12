@@ -328,6 +328,77 @@ test("saving strategy does not run it; explicit Run does, and stale metadata nev
   await assert.rejects(auto.commit(data.session.id, data.session.metadata!, { revision: readPolicy(data.session).revision, fingerprint: historyHash(data.messages) }), /no live suspension/)
 })
 
+for (const action of ["strategy", "run", "resume"] as const) {
+  for (const stage of ["session read", "native write"] as const) test(`cancelled ${action} during ${stage} leaves the manual suspension usable`, async t => {
+    const { data, auto, host } = await setup(t)
+    const sessionID = data.session.id
+    let fits = false
+    const waiting = auto.beforeRequest(data.messages, {
+      model: { providerID: data.model.providerID, modelID: data.model.id },
+      protectedIDs: [data.messages.at(-2)!.info.id],
+      estimate: () => fits ? 1 : 50000,
+    }).catch(error => error)
+    const session = host.session, update = host.update
+    try {
+      await until(() => !!auto.observe(data.session).pause)
+      const pauseID = auto.observe(data.session).pause!.id
+      if (action === "run") await auto.command(sessionID, { action: "strategy", strategy: "AUTO_SESSION" })
+      const before = structuredClone(data.session.metadata)
+      fits = action === "resume"
+      let cancelled = false
+      if (stage === "session read") host.session = async id => { cancelled = true; return session(id) }
+      host.update = async (...args) => {
+        if (stage === "native write") cancelled = true
+        args[3]?.()
+        await update(...args)
+      }
+      const command = action === "strategy" ? { action, strategy: "AUTO_SESSION" as const } : { action, pauseID }
+      await assert.rejects(auto.command(sessionID, command, () => {
+        if (cancelled) throw new Error("Client disconnected")
+      }), /Client disconnected/)
+      assert.deepEqual(data.session.metadata, before)
+      assert.equal(auto.observe(data.session).pause?.phase, "manual")
+      assert.equal(data.jobs, 0)
+      host.session = session
+      host.update = update
+      fits = true
+      await auto.command(sessionID, { action: "resume", pauseID })
+      assert.equal(await waiting, undefined)
+    } finally {
+      host.session = session
+      host.update = update
+      auto.cancel(sessionID)
+      await waiting
+    }
+  })
+}
+
+test("a commit queued behind pause publication cannot become an idle edit after Stop", async t => {
+  const { data, auto, host } = await setup(t)
+  const sessionID = data.session.id
+  const entered = deferred(), release = deferred()
+  const update = host.update
+  host.update = async (...args) => {
+    if (!args[1][KEY]) { entered.resolve(); await release.promise }
+    args[3]?.()
+    await update(...args)
+  }
+  const waiting = auto.beforeRequest(data.messages).catch(error => error)
+  try {
+    await entered.promise
+    const policy = readPolicy(data.session)
+    const active = project(data.messages, policy).at(-1)!
+    const next = append(policy, operation("delete", [active]))
+    const pending = auto.commit(sessionID, { [KEY]: next }, { revision: policy.revision, fingerprint: historyHash(data.messages) })
+    data.idle = true
+    auto.cancel(sessionID)
+    release.resolve()
+    await assert.rejects(pending, /suspension changed|stopped|no longer active/i)
+    assert.match(String(await waiting), /stopped/)
+    assert.deepEqual(readPolicy(data.session), policy)
+  } finally { release.resolve(); auto.cancel(sessionID); await waiting }
+})
+
 test("external source changes block resume; explicit abort cancels the gate without a user message", async (t) => {
   const { data, auto } = await setup(t)
   const waiting = auto.beforeRequest(data.messages).catch((error: Error) => error)
@@ -467,6 +538,33 @@ test("cancelled last-resort helper cannot apply late output", async (t) => {
   assert.equal(readPolicy(data.session).operations.length, 0)
 })
 
+test("Stop during last-resort helper cleanup discards the late candidate before recounting it", async t => {
+  const { data, host, auto } = await setup(t, "AUTO_SESSION", 1000)
+  data.messages = [data.messages[0], ...data.messages.filter(message => message.info.role === "assistant")]
+  const held = deferred()
+  const remove = host.remove
+  let removing = false, candidates = 0
+  host.remove = async id => { removing = true; await held.promise; await remove(id) }
+  const waiting = auto.beforeRequest(data.messages, {
+    model: { providerID: data.model.providerID, modelID: data.model.id },
+    protectedIDs: data.messages.map(message => message.info.id),
+    estimate: policy => {
+      if (policy.operations.length) candidates++
+      return policy.operations.length ? 1 : 50000
+    },
+  }).catch(error => error)
+  try {
+    await until(() => removing)
+    auto.cancel(data.session.id)
+    held.resolve()
+    assert.match(String(await waiting), /stopped/)
+    await until(() => data.removed.length === 1)
+    assert.equal(candidates, 0)
+    assert.equal(readPolicy(data.session).revision, 0)
+    assert.equal(auto.observe(data.session).pause, undefined)
+  } finally { held.resolve(); auto.cancel(data.session.id) }
+})
+
 test("last-resort snapshot drift prevents application and ends AUTO without a manual gate", async (t) => {
   const { data, host, auto } = await setup(t, "AUTO_SESSION", 1000)
   data.messages = [data.messages[0], ...data.messages.filter((message) => message.info.role === "assistant")]
@@ -504,6 +602,47 @@ test("idle during the history read still prevents acquisition if the Stop event 
   await assert.rejects(auto.beforeRequest(data.messages), /stopped before context suspension/)
   assert.equal(auto.observe(data.session).pause, undefined)
   assert.equal(data.jobs, 0)
+})
+
+test("a delayed terminal event during the first native read is checked against that request's busy time", async t => {
+  const { auto, data } = await setup(t)
+  const id = data.session.id
+  const owner = auto.beginRequest(id)
+  auto.cancel(id, 199)
+  owner.check() // The native read checks ownership before handing its timestamp to the hook.
+  owner.busySince = 200
+  owner.check()
+  assert.throws(() => auto.beginRequest(id), /already owns/)
+  auto.cancel(id, 199)
+  owner.check()
+  auto.cancel(id, 200)
+  assert.throws(owner.check, /stopped/)
+  owner.release()
+})
+
+test("pending terminal events keep the newest Stop and fail closed if the busy timestamp is unavailable", async t => {
+  const { auto, data } = await setup(t)
+  for (const busySince of [200, undefined]) {
+    const owner = auto.beginRequest(data.session.id)
+    auto.cancel(data.session.id, 201)
+    auto.cancel(data.session.id, 199)
+    owner.busySince = busySince
+    assert.throws(owner.check, /stopped/)
+    owner.release()
+  }
+})
+
+test("a timestamped Stop during the first read lets a successor claim ownership immediately", async t => {
+  const { auto, data } = await setup(t)
+  const old = auto.beginRequest(data.session.id)
+  auto.cancel(data.session.id, 201)
+  const next = auto.beginRequest(data.session.id)
+  old.busySince = 202
+  next.busySince = 202
+  assert.throws(old.check, /stopped/)
+  old.release()
+  next.check()
+  next.release()
 })
 
 test("Stop during the first preflight read revokes only the old hook even when the successor is already busy", async t => {

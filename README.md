@@ -1,22 +1,23 @@
 # OpenCode Context Manager
 
-Control what stays in an OpenCode session's model context. Split large turns into manageable subturns, prune reasoning or tool results, summarize or delete selected ranges, and restore them later without deleting the stored conversation.
+Use **`/context-manager`** to split long turns, prune reasoning or tool results, summarize or delete ranges, and [restore them](#restore-selected-context) one layer at a time. This changes what OpenCode sends to the model (the **effective context**) while keeping the stored conversation.
 
-This is a source-based OpenCode V2 plugin, not a published npm package. Summarization uses your provider and can cost money. Summaries are lossy, token counts are estimates, and pruning is not secure erasure.
+[Automatic cleanup](#automatic-cleanup-and-request-budgets) is on by default. Summaries and assisted edits can incur provider charges. Summaries may lose detail, token counts are estimates, and removing context is [not secure erasure](#storage-privacy-and-limits).
 
 ## Install
 
-Requires OpenCode **>=2.4.3 <3**, Node.js **22+**, and npm. Upgrade OpenCode before updating the plugin. Existing saved plugin data remains supported.
+Install from source with OpenCode **>=2.4.3 <3**, Node.js **22+** and npm. There is no published npm package or build step.
 
-1. In the repository, install dependencies:
+1. From the repository root, install dependencies and print the `src` directory URL:
 
    ```sh
    npm ci --ignore-scripts
+   node --input-type=module -e "import {pathToFileURL} from 'node:url'; console.log(pathToFileURL(process.cwd()+'/src').href)"
    ```
 
-   Keep optional platform dependencies. On Windows, use `npm.cmd` if PowerShell blocks npm's shim. No build step is needed.
+   Keep optional platform dependencies. Use `npm.cmd` if Windows PowerShell blocks npm's shim.
 
-2. Merge this into project or global `opencode.json(c)`:
+2. Merge this into `opencode.json(c)` in your project root, `.opencode/` or the global config directory (`~/.config/opencode/` or `$XDG_CONFIG_HOME/opencode/`). Replace `package` with the printed URL, keeping your other plugins and settings.
 
    ```jsonc
    {
@@ -31,183 +32,192 @@ Requires OpenCode **>=2.4.3 <3**, Node.js **22+**, and npm. Upgrade OpenCode bef
    }
    ```
 
-   Point to the **`src` directory**, not an entrypoint file. OpenCode discovers both server and terminal plugins there; do not register the terminal plugin separately. Generate an escaped directory URL from the repository:
+   One [plugin entry](https://opencode.ai/docs/build/plugins#load) pointing to the **`src` directory** loads both server and terminal components. No separate `cli.json` entry is needed. See [Options](#options) to customize cleanup.
 
-   ```sh
-   node --input-type=module -e "import {pathToFileURL} from 'node:url'; console.log(pathToFileURL(process.cwd()+'/src').href)"
-   ```
+3. In an open terminal session, run **`/context-manager`** or choose **Context manager** from the command palette (**Ctrl+P**).
 
-3. Open a session and run **`/context-manager`**, or choose **Context manager** from the command palette.
+**`compaction.auto: false` is required.** OpenCode checks for [native compaction](https://opencode.ai/docs/compaction) before the plugin runs. The setting disables OpenCode's automatic checkpoints, background summaries and overflow recovery, leaving existing checkpoints and plugin cleanup intact. Use `/context-manager`: OpenCode may accept `/compact`, but the plugin blocks new native summaries and provider checkpoints.
 
-**`compaction.auto: false` is required.** OpenCode checks for automatic compaction before the plugin sees the request. This setting disables the host's automatic checkpoints, background summaries and overflow recovery, not Context Manager's cleanup. Use `/context-manager`, not `/compact`: OpenCode can accept a manual compaction request, but the plugin blocks generation of a new native summary or provider checkpoint. Disabling native automation does not undo existing checkpoints.
-
-OpenCode watches plugin/config changes. Coordinate updates with active work; dependency updates require a service restart and terminal reconnect. If you develop the plugin, keep the live installation in a separate frozen clone. See [Contributing](docs/contributing/README.md).
-
-RPC supports remote connections, but installation and artifact delivery are not fully remote: source entrypoints must be available to the terminal, and exports/spills remain on the server. See [OpenCode plugin configuration](https://opencode.ai/docs/build/plugins).
+**Updating:** Upgrade OpenCode first. Configuration and plugin changes can reload live. Update dependencies between sessions, then restart the service and reconnect the terminal so plugin versions match. For [development](docs/contributing/README.md), keep the live installation in a separate frozen clone.
 
 ## Select and reduce context
 
-Close a range with **Space → move → Space**. Repeat to select disjoint ranges. Press **c** to choose an action: arrows navigate, Space toggles, Enter runs, and Esc cancels. The initial action is detailed summarization.
+Edit when the session is idle or paused for manual cleanup.
+
+1. Press **Space** on the first and last rows of a range, or twice on one row. Repeat for nonoverlapping ranges. Adjacent ranges stay separate. **Space** inside a closed range removes it.
+2. Press **c**. Move with **↑/↓**, toggle with **Space**, then press **Enter** to run. **Summarize (detailed)** starts checked. **Esc** cancels the menu or an open range, then goes back.
 
 | Action | Effect |
 | --- | --- |
-| Prune reasoning | Remove safe reasoning parts. Preserve visible assistant text and the host's treatment of failed/interrupted attempts. |
-| Prune tools (large) | Keep a token-budgeted beginning and end with an omission notice. Preserve inputs and attachments. |
-| Prune tools (all) | Replace completed/error results, including attachments, with `[Tool output pruned]`. Keep calls and inputs. |
-| Prune tools (delete) | Remove entire tool calls and results. Requires reasoning pruning. |
-| Summarize (detailed) | Create a detailed replacement, with at most one size-review follow-up. |
-| Summarize (brief) | Create a shorter, single-pass replacement. |
-| Delete | Remove the selected range from effective context and keep a selectable **DELETED** row for restoration. |
-| Split into subturns | Divide one ordinary turn or subturn into separately selectable parts; enter a requested count. |
-| Merge subturns | Join contiguous ordinary sibling subturns from the same original user turn. |
+| Prune reasoning | Remove eligible reasoning parts, keeping visible assistant text. Protected reasoning in failed or interrupted attempts may still reach the model. |
+| Prune tools (large) | Keep the beginning and end of large results, an omission notice, inputs and attachments. |
+| Prune tools (all) | Replace completed and error results, including attachments, with `[Tool output pruned]`. Keep calls and inputs. |
+| Prune tools (delete) | Remove whole calls and results. Reasoning pruning is required and selected automatically. |
+| Summarize (detailed) | Detailed replacement per range, with at most one size review. |
+| Summarize (brief) | Shorter, single-pass replacement per range. |
+| Delete | Leave a selectable **DELETED** row. It contributes no messages, placeholder or content tokens. |
+| Split into subturns | Make parts of a long turn independently selectable. |
+| Merge subturns | Join adjacent sibling subturns. |
 
-Reasoning pruning combines with one tool mode. Summary modes, Delete, Split and Merge are standalone. Pruning, deletion, restoration, splitting and merging make no model calls, do not change past tool execution, and do not disable future tools.
+Reasoning pruning can combine with one tool mode. All other actions run separately. Only summaries and assisted edits call a model. Context edits never rerun commands, reverse tool effects or disable future tools.
 
-Background subagents can finish after the primary agent becomes idle. Saved reductions keep their original range: later results and resumed work remain outside it. Restoring that range leaves the new results intact. A continuation may appear as a separate row with the same turn number.
-
-A range may start with completed direct shell input, shown as **SHELL** with its command/output. For a background shell, include its visible completion or subsequent user context; the omitted shell record alone is not a model-visible range. Running shells and native checkpoints remain protected. Expansion restores the original shell/completion placement without rerunning the command.
-
-An interrupted attempt is not necessarily discarded. OpenCode can replay reasoning followed by visible output or a tool that ran, while omitting an unfinished tail. Context Manager preserves that distinction in summaries, local counts and effective exports without changing stored history or the fingerprints of saved reductions. Reasoning pruning does not remove visible text by guessing where it came from. These turns use the normal **reasoning pruned** status.
-
-Deleted ranges contribute no messages, placeholder text or local content tokens. They remain indivisible until restored. A wider deletion can contain prior summaries, pruning or deletions; an already-deleted-only selection is rejected without a write.
-
-### Split and merge subturns
-
-Select **one ordinary turn or subturn**, press **c**, choose **Split into subturns**, and enter a whole-number count **≥2**. With default settings, the selected source must contain **at least 50,000 tokens**, and every resulting part must contain **at least 10,000 tokens at split time**. Later pruning or summarization may reduce a part below that minimum.
-
-Cuts follow a settled assistant message's **complete native tool batch**. Calls within one message are never split apart. The requested count is reduced to the feasible count if necessary; fewer than two valid parts means no split. Counts use current effective content and the consuming main model's tokenizer, excluding hidden restoration content, provider overhead and runtime background.
-
-Select **two or more contiguous ordinary siblings from the same original user turn** and choose **Merge subturns** to join them. Expand any summary or DELETED row first. Each sibling's independent restoration layers survive merging. Split and Merge change grouping metadata only: provider content stays unchanged. Later appended work grows the final subturn rather than creating fixed-size chunks.
-
-## Summaries and progress
-
-Selected ranges generate in parallel from one frozen effective-context snapshot. **Only a complete successful batch applies**, in one checked write. If a range fails, successful drafts stay pending; **g** retries only failed ranges. Initial summaries apply automatically. Inspect, edit or restore them afterward.
-
-A summary starting at a continuation subturn does not insert a duplicate of the original user prompt.
-
-The batch screen shows:
-
-- Ready ranges out of the total.
-- Each agent's status and elapsed time.
-- **Revising: too large / too small** when a detailed summary receives its one size-review prompt. This refers to the first draft and the soft review guide, not a provider limit or an error.
-- Estimated output and reasoning token counts while running.
-- The accepted draft's estimated token count when ready.
-
-Counts marked **≈** use the helper model's local tokenizer mapping or configured fallback, not provider billing totals. Live counts cover generated output across the helper conversation, including size reviews, but exclude input text. Ready counts measure only the accepted draft. Stream fragments are joined before counting; estimates can adjust as text arrives. These counters stay in tokens even when local context totals are switched to characters. They are not completion percentages or ETAs. Providers can buffer output or omit reasoning. Missing updates do not prove an agent is stuck; a progress-read failure does not stop generation or authorize applying a draft.
-
-Summary and edit helpers run in separate, tool-free sessions. The plugin archives each helper before selecting its model so it cannot change the default for new sessions. Helpers do not report completion to the main session or start another main-model request.
-
-Empty, failed, cancelled, provider-blocked or incomplete output is rejected. If any assistant response to a helper prompt hits its output limit, a later successful continuation does not make it acceptable: the plugin neither assembles truncated chunks nor accepts only the continuation tail. An additional user or synthetic input before result extraction also rejects the result, including follow-ups admitted by an idle hook.
-
-### Choose the helper's context
-
-In **c**, select detailed or brief summarization and optionally toggle one isolation setting:
-
-| Setting | Helper receives |
-| --- | --- |
-| Both off | Selected range, full effective history and captured runtime background. |
-| Isolated summarization (head included) | Selected range and preceding effective history; no later history or runtime background. |
-| Isolated summarization (total) | Only the selected range; no surrounding history or runtime background. |
-
-The options are mutually exclusive, off by default, and available only for summaries. Switching detailed/brief preserves isolation; switching to another action clears it. These are inspector choices, not global options. Summarization instructions are always included.
-
-Each range uses its own boundary against the frozen snapshot. Sibling summaries never become another helper's background. Retries and automatic size reviews keep the chosen scope.
-
-**Manual summaries let the provider decide whether input fits.** The plugin does not veto user-started summaries, size reviews or saved-summary edits based on a local token estimate. Host/provider limits still apply. Without isolation, splitting the selection into smaller ranges does not shrink each helper's full background. Total isolation can help, but the selected range must still fit. Isolation does not reduce unselected main-session history or bypass Resume checks.
-
-## Read, edit and restore
+### Inspect the result
 
 | Key | Action |
 | --- | --- |
-| Enter | Read the focused turn or summary. Readers omit tool activity/reasoning and label unfinished answers. |
-| Ctrl+E | Immediately restore one layer for each selected item, without a preview or confirmation. |
-| e / r in a summary | Edit manually / request a model-assisted edit. |
-| Ctrl+S in an editor | Save, send or explicitly apply, according to the editor mode. |
-| m / t | Choose summary model / effort. |
-| a | Save the session's cleanup strategy; does not start work. |
-| g | Retry failed batch ranges, or explicitly run AUTO while paused. |
-| v | Cycle Overview → Details → Content → Runtime. |
-| n | Switch local token/character counts; request guards stay in tokens. |
-| s | Browse subagent contexts. |
-| Tab | Switch panes. Below 80 columns, panes use the full width. |
-| f / o / ? | Reload / export / help. |
-| Esc | Cancel the current selection, editor or running agents; otherwise go back. A paused exit offers Stay, Resume or Abort. |
+| ↑/↓ or k/j | Move one row, Shift for five. PageUp/PageDown move a page; Home/End jump to either end. |
+| Enter | Read a summary or a turn's prompt and final answer. Readers flag unfinished answers and hide tools and reasoning. Arrows scroll 10 lines. |
+| v | Cycle Overview → Details → Content (including reasoning and tools) → Runtime (latest capture). |
+| Tab | Switch panes. Below 80 columns, one pane fills the width. |
+| n | Toggle local token/character totals. Request guards and summary progress always use tokens. |
+| f / o / ? | Refresh / export effective context / open help. |
 
-Restoration is local to the selection:
+Counts, summaries and exports follow OpenCode's partial replay of interrupted attempts, even on rows marked **reasoning pruned**. Late background results and resumed work stay outside saved reductions and may appear as a continuation with the same turn number.
 
-- A summary expands to its pre-summary effective state, retaining any earlier pruning.
-- A DELETED range restores its pre-deletion turns, summaries and pruning.
-- A pruned ordinary turn restores its latest effective pruning action. Combined reasoning/tool pruning restores together; separate actions restore one layer at a time.
-- Restore a summary or deleted range before restoring layers hidden inside it. Other turns remain unchanged, even if a pruning operation originally covered a wider range.
+### Split and merge subturns
 
-Restoration makes no model call and can increase context size. The normal Resume guard still applies. It cannot recover content removed by OpenCode or replace a stored spill preview with the full external output file.
+**Split:** Select one ordinary user turn or subturn and request a whole number of parts ≥ 2. Defaults require **50,000 tokens** or more in the source and at least **10,000 per part** at split time. Later reductions can leave smaller parts.
 
-Model-assisted summary editing starts a separate dialogue containing only the saved summary and edit request. Proposals require explicit application; they do not receive the original range or full session background.
+Cuts follow complete tool batches in settled assistant messages. Calls in one message stay together. The count may drop to fit; fewer than two valid parts means no split. Sizes use the main model's tokenizer on effective content, excluding hidden layers, runtime background and provider overhead.
+
+**Merge:** Select one range of at least two adjacent ordinary subturns from the same original user turn. Expand summaries and DELETED rows first. Both actions preserve model content and independent restoration layers. Appended work grows the final subturn.
+
+### Restore selected context
+
+Select ranges and press **Ctrl+E** to restore **one layer per selected item immediately**, without preview or confirmation. Unselected turns stay unchanged, even after a wider prune.
+
+- A **summary** expands to its previous context, keeping earlier pruning. If you delete the calls in a tool-only subturn and then summarize it, restore once to expand the summary, again to recover the calls.
+- A **DELETED** row restores its prior turns, summaries, pruning and nested deletions. You can include deleted rows in a wider deletion, but cannot delete them alone.
+- A **pruned turn** restores its last pruning action. Combined reasoning and tool pruning restore together.
+
+Summaries and deletions stay indivisible until expanded. Restoring can raise context above the Resume threshold. It cannot recover content omitted by OpenCode or replace a stored preview with the full external file.
+
+## Summarize and edit ranges
+
+Start with a user message, a subturn or a completed direct shell command (**SHELL**). For a background shell, include its visible completion or later user context. Expansion restores the original placement. Summarizing a continuation subturn does not repeat the original prompt.
+
+### Choose what the helper sees
+
+Press **m** for model or **t** for effort. In **c**, choose detailed or brief, then optionally toggle one isolation setting. Each helper receives instructions, its selected range (with attachment descriptions) and this background:
+
+| Inspector setting | Additional background |
+| --- | --- |
+| Both off (default) | All other effective history and captured runtime context. |
+| Isolated summarization (head included) | Preceding effective history only. |
+| Isolated summarization (total) | None. |
+
+Isolation persists across summary modes, reviews and retries. Other actions clear it. Helpers run in parallel from one frozen snapshot without seeing each other's drafts.
+
+**If input is too large**, try total isolation or a larger helper model. Smaller selections still send the full background by default. OpenCode and the provider enforce input limits for manual summaries, reviews and edits. Isolation affects only helper input; the main session's Resume check still applies.
+
+### Track or retry a batch
+
+**The whole batch applies automatically** once every draft succeeds and the snapshot passes validation. Ready drafts wait if another fails. Use **m/t** to switch model or effort and **g** to retry only failed ranges. **Esc** cancels helpers or discards a pending batch. A write already in progress may finish.
+
+The screen shows ready/total, status and elapsed time. **Revising: too large / too small** means the first detailed draft fell outside the soft 2×–20× reduction guide. Manual summaries need not save tokens.
+
+**≈** estimates generated output and reasoning with the helper's tokenizer or fallback, including reviews but excluding input. Ready counts measure only the accepted draft. Estimates can change as fragments join. Buffered output, hidden reasoning or missing updates need not mean a stalled job. Counts are neither billing totals nor time estimates.
+
+Helpers reject empty, failed, cancelled, blocked or incomplete responses, including truncated output followed by a successful continuation. Extra user or synthetic input before result collection also invalidates the response.
+
+### Edit an applied summary
+
+Focus a summary and press **Enter**:
+
+- **e** edits manually; **Ctrl+S** saves and **Esc** cancels.
+- **r** requests a model edit. **Ctrl+O / Ctrl+T** choose model/effort in the request editor. **Ctrl+S** sends the request. Review the proposal, request another change or press **Ctrl+S** again to apply. Leaving the reader discards unapplied proposals.
+
+The edit helper sees only the summary and editing dialogue. Saved revisions have no separate undo. Both types of helper run in separate, archived, tool-free sessions. They neither change new-session model defaults nor trigger follow-ups in the main session.
 
 ## Observe subagents
 
-Run **`/context-agents`** from the parent session, choose **Subagent contexts** in the command palette, or press **s** in Context Manager.
+Run **`/context-agents`** from the parent session, choose **Subagent contexts** in the palette or press **s** in Context Manager. Internal summary and edit helpers are excluded.
 
-- **Enter** opens the selected child's effective context: turns, applied summaries/pruning, local counts, request budget and automatic-compaction state.
-- **s** browses that child's children; **Esc** goes back. **n/p** pages through long child lists.
-- The list refreshes every five seconds; an open context refreshes every two seconds. **f** refreshes immediately. Cursor and closed range selections are retained where their sources remain visible.
-- **v** cycles Overview, Details, Content and Runtime. Content includes effective reasoning and tool records. Enter opens a reader snapshot; close it to return to refreshing context.
+- **Enter** opens the child's turns, reductions, counts, budget and cleanup state. **s** shows its children, **n/p** page through the list and **Esc** goes back.
+- The list refreshes every 5 seconds, an open context every 2 seconds. **f** refreshes now. Cursor and selections follow visible sources. **Enter** freezes a reader snapshot until closed.
+- **Details** shows capture times. Usage and requests are historical snapshots, not a live stream. A failed refresh marks the snapshot stale. Children awaiting initialization or repair may be unavailable.
 
-This observation screen stays **read-only**, including after the child finishes. Pruning, restoration, summary editing, model requests, export, strategy changes, Resume and Abort are disabled. Closing it never stops or resumes the child. Internal summary/edit helpers are excluded from the child list.
-
-These are effective-context snapshots, not a live output stream or exact provider request. Request captures and usage are historical; Details shows their capture time. A failed refresh leaves the last snapshot visible with a stale warning. A child whose saved state needs initialization or repair may be unavailable until its normal execution handles that state; observation does not repair or rewrite it.
+Observation stays **read-only**, even after completion. You can select ranges for counts, but cannot edit, run helpers, export, change strategy, resume or abort. Leaving never affects execution.
 
 ## Automatic cleanup and request budgets
 
-The plugin checks every main model request, including tool continuations. When the request exceeds its cleanup threshold, it holds that request rather than sending oversized context.
+Context Manager checks every main-model request, including tool continuations. It holds requests above **input capacity − `headroom`**. Equality fits. Capacity is the positive input limit, otherwise context minus output, capped by any known positive context limit. The output cap stays intact.
+
+Press **a** to choose a strategy. **Enter** saves it for this session without starting cleanup.
 
 | Strategy | Behavior |
 | --- | --- |
-| AUTO_PER_TURN — default | Split the first eligible oversized turn when possible, then group eligible turns/subturns oldest first until a contiguous range exceeds `minRangeTokens`; try the earlier prefix once if necessary. |
-| AUTO_SESSION | Try the earlier prefix once. |
-| MANUAL | Pause for cleanup; explicitly resume only when the estimate fits. Top-level sessions only. |
+| `AUTO_PER_TURN` (default) | Summarize consecutive eligible turns or subturns, oldest first. If needed, try all history before protected input once. |
+| `AUTO_SESSION` | Summarize all history before protected input once, without automatic splitting. |
+| `MANUAL` | Pause for cleanup and explicit Resume. Top-level sessions only. |
 
-AUTO_PER_TURN uses current effective source-content tokens, measured with the main model's tokenizer. With the default **10,000**, turns of 4,000, 5,000, 2,000, 6,000 and 7,000 tokens select **turns 1–3** for one summary. Equality is not enough: a 10,000-token range includes the next eligible turn if available, including when splitting produces exactly 10,000-token parts. Existing summaries, deleted ranges and already-attempted turns separate ordinary ranges. If no contiguous eligible range exceeds the minimum, the earlier-prefix fallback still runs once, even when that prefix is smaller. The setting is not a required saving, a new request threshold or a lower post-cleanup target. AUTO rechecks the request budget after each applied summary and resumes as soon as it fits.
+Children track reductions and usage independently and use `AUTO_PER_TURN` in place of `MANUAL`. Automatic helpers check estimated input capacity. Helpers never compact recursively.
 
-Automatic splitting applies only in AUTO_PER_TURN, to an eligible ordinary turn/subturn **strictly above `splitThresholdTokens` (100,000 by default)**. It requests `ceil(content tokens / maxSubturnTokens)` parts, using the same split safeguards and minimum as manual splitting. The default **50,000-token maximum is a soft target**: legal tool boundaries can force larger parts; the minimum remains mandatory. If no valid split exists, normal summary/prefix/last-resort paths remain available. AUTO_SESSION and manual range selection do not automatically split.
+### Resume a paused request
 
-Normal cleanup protects active execution and steered inputs, including a fork notice or background result delivered before the latest prompt. AUTO_PER_TURN can split an oversized active turn; **only the final subturn of that original active turn remains protected**, while earlier subturns become eligible. Other active/steered groups remain protected.
+In `/context-manager`, reduce earlier context or choose an AUTO strategy with **a** and start it with **g**. Press **Esc** for **Stay** (**s** or **Esc**), **Resume** (**r**, when the live estimate fits) or **Abort** (**a**). AUTO resumes as soon as the request fits.
 
-If ordinary AUTO attempts cannot make the request fit, **last resort** summarizes the largest safe prefix before the retained tail, even within an unfinished turn. It preserves whole messages/tool pairs, existing summaries, live system instructions and tool definitions. Entry into last resort writes a warning to the log and notifies connected TUIs; splitting does not guarantee its elimination.
+Resume releases the original request without adding a prompt or dropping queued input. Stop, moving or deleting the session, changing its model or effort, and reloading or unloading the plugin invalidate the pause. A saved notice cannot restart work.
 
-Last resort uses independent prefix-only helpers, with at most **four rounds and 64 requests**. It applies only a complete result that makes the request fit. If no safe prefix exists, generation fails, or the result is still too large, AUTO ends with an error—not a manual pause or an oversized dispatch. Smaller tasks, a larger model or a smaller retained tail may help.
+### How AUTO chooses a range
 
-Child sessions have independent ledgers and accounting. Inherited/selected MANUAL becomes AUTO_PER_TURN for children. Summary/edit helpers do not recursively compact. Automatic helpers enforce estimated input capacity; manual helpers leave capacity decisions to the provider.
+`AUTO_PER_TURN` groups turns until their effective content **exceeds** `minRangeTokens`, measured with the main model's tokenizer. At the default **10,000**, a sequence of 4,000, 5,000, 2,000, 6,000 and 7,000 tokens gives one summary for **turns 1–3**. Exactly 10,000 needs another eligible turn. Summaries, deletions and previously attempted turns break a range. The fallback can be smaller.
 
-Resume releases the **original held request**, without a fabricated continuation prompt. Stop, move, deletion, reload and unload revoke its authority. Saved pause notices cannot resume work after restart. Queued inputs are not silently discarded.
+Both AUTO strategies request detailed summaries with full background. They apply only reductions that lower the forecast and recheck the budget after each. `minRangeTokens` sets neither a required saving nor a new Resume threshold.
 
-### Understand the numbers
+Only `AUTO_PER_TURN` tries to split eligible turns or subturns **above** `splitThresholdTokens` (default 100,000). It requests `ceil(content tokens / maxSubturnTokens)` parts, at least two, using the [manual split rules](#split-and-merge-subturns). Tool boundaries can force parts above the 50,000-token target. If no split works, cleanup continues.
 
-The overview separates local text totals from the **Last request guard** or **Live guard** during a pause. The meter compares the forecast with the cleanup threshold, not the model's full context window. Missing samples or a changed model do not get an invented percentage. Details contains full accounting/model/tokenizer information.
+Normal cleanup protects active work and steered inputs, including fork notices and background results before the latest prompt. After exhausting earlier ranges, `AUTO_PER_TURN` may split an oversized active turn. Only its final subturn stays protected; other active and steered groups keep their protection.
 
-Input capacity is a positive explicit input limit, or otherwise **context limit − output limit**, capped by a known positive context limit. The cleanup threshold is **input capacity − headroom**; equality fits. The plugin preserves the host/provider output cap.
+**Last resort:** If normal cleanup falls short, AUTO logs a warning and notifies connected terminals. Separate helpers summarize only the largest safe prefix before the retained tail, even within an unfinished turn. The cut keeps messages, tool pairs and summaries whole. Live instructions and tool definitions stay in place.
 
-The guard uses compatible provider-reported usage plus estimated changes since that request. Added content receives a conservative multiplier; removed content receives only its unscaled local estimate as credit. Unexplained provider overhead is retained. The same estimate governs cleanup candidates and Resume.
+Last resort allows up to **four rounds and 64 requests**. It applies only a complete result that fits. Otherwise AUTO fails without pausing for manual cleanup or sending the oversized request. Try a smaller task, larger model or lower `lastResortKeepTokens`.
 
-- **provider-matched:** a captured outgoing request paired with its usage report.
-- **provider-unpaired:** conservative reconstruction without a captured request sample.
-- **local-fallback:** no compatible report; local estimates use the configured multiplier.
+### Read the guard
 
-Host upgrades and changes to the model, variant, agent, tokenizer, provider route, configured identity or model capabilities invalidate incompatible measurements. Changing the session’s model or effort while a request is held does not let Resume send the old request under the new selection. Forks and reconciled native reverts measure their own subsequent requests rather than treating inherited usage as current.
+Overview separates local text totals from the historical **Last request guard** or paused **Live guard**. The meter compares the forecast with the cleanup threshold, not the full window. Missing or incompatible samples may leave it blank. **Details** shows the model, tokenizer and estimate source:
 
-These are forecasts, not exact provider counts. The guard uses rough allowances for images and PDFs and estimates inline audio and video from payload size. It does not tokenize typed attachments as base64 prose. Genuine text/JSON/error payloads remain text-counted. OpenCode can filter unsupported attachments or retry a rejected payload with older media removed after the guard runs, even with automatic compaction off. Keep headroom for unknown overhead.
+- `provider-matched`: captured request paired with its provider usage report.
+- `provider-unpaired`: conservative reconstruction from usage without a matching capture.
+- `local-fallback`: no compatible report; local estimate × `estimateMultiplier`.
 
-If another plugin routes a request to a different model, the guard needs the **target model’s** input limit. Make that target available in the OpenCode model catalog. If it is hidden and its limits cannot be verified, Context Manager refuses the guarded request rather than using the visible router’s capacity.
+Cleanup and Resume use the same forecast. With a provider report, the guard scales additions by the larger of `estimateMultiplier` and the observed provider/local ratio. It subtracts only unscaled local estimates for removals, preserving unexplained overhead. Host, agent, tokenizer, model, effort, capability, route or provider identity changes can invalidate samples. Forks and committed reverts establish fresh measurements.
+
+The guard estimates images and PDFs with fixed allowances and inline audio/video by payload size. Text, JSON and errors count as text. OpenCode may filter media or retry without older attachments after the check. Leave headroom for unknown overhead.
+
+If a router changes models, expose the **target model** in OpenCode's catalog. The guard refuses requests when it cannot verify that model's limits. During a pause, the inspector uses the target model's tokenizer for counts, splits and pruning, even when the session selector still shows the router.
+
+## Fork or revert a session
+
+Both operations keep earlier reductions reversible, even across last-resort boundaries. A summary or deletion crossing the cutoff expands to reveal only the retained content, including complete nested layers. This can increase context without calling a summarizer. The request guard still applies.
+
+### Fork with `/fork`
+
+A full fork keeps all applied reductions. Forking at a user message copies history **before** it. For example, forking at turn 19 from summaries 1–10 and 11–20 keeps summary 1–10 and turns 11–18, with turn 19 as a draft in the composer.
+
+The plugin verifies the copy without changing the source, even immediately after a committed revert. Once initialized, the fork survives restart or source deletion. **Ctrl+E** affects only the fork. Background jobs stay with the original session.
+
+### Revert with `/undo` or the Revert message action
+
+Open the inspector before reverting so the plugin can verify older reductions against intact history. `/undo` stages a rollback of the latest user turn; **Revert** lets you select an earlier message.
+
+```text
+Before:  summary 1–10, turn 11
+Revert:  turn 8
+After:   turns 1–7, with turn 8 in the input box
+```
+
+While staged, you can inspect the retained history but edits are blocked. **`/redo`** cancels the rollback. Submitting the edited prompt commits the cutoff; **`/redo` no longer works**. The plugin verifies retained reductions before the next request. OpenCode handles [file rollback](https://opencode.ai/docs/snapshots), which can persist even if that request fails.
+
+Stopping before the agent answers or runs a tool can return the last prompt to an empty composer. This commits the cutoff immediately, without rolling back files. Edit and resend the prompt; earlier reductions remain applied.
 
 ## Options
 
-Set `options` on the plugin entry in project or global **`opencode.json(c)`**, not `cli.json`. Global configuration normally lives under `~/.config/opencode/`; `XDG_CONFIG_HOME` can change that root. Preserve unrelated providers, permissions and plugins when merging settings.
-
-Every option is optional. `{}` uses the defaults below. Unknown keys and invalid values are rejected, including explicit `null`, numeric strings and booleans in numeric fields. Omitted fields keep their own defaults; they are not automatically adjusted to fit other overrides. Cleanup strategy is selected per session with **a**, not a configuration option.
+Set `options` on the plugin entry in `opencode.json(c)`. `{}` uses all defaults. Omitted fields keep their defaults regardless of other overrides. Unknown keys and `null` are rejected. Numeric fields require finite numbers, not strings or booleans; integers must be safe integers. Choose the strategy per session with **a**.
 
 ### Complete configuration example
 
-This includes every configurable parameter. Numeric values and fallback encoding are defaults. Replace the illustrative model IDs, or omit `summarizer` to inherit the main model/effort. Use an empty `overrides` object unless an explicit tokenizer mapping is needed.
+Numeric values and the fallback encoding are defaults. Replace the sample path. Substitute real model IDs or omit `summarizer` to inherit the main model and effort. Use `"overrides": {}` unless you need a tokenizer mapping.
 
 ```jsonc
 {
@@ -246,97 +256,56 @@ This includes every configurable parameter. Numeric values and fallback encoding
 
 ### Layout and cleanup
 
-| Parameter | Default | Meaning and constraint |
+| Option | Default | Meaning and constraints |
 | --- | --- | --- |
-| `ui.maxLinesPerTurn` | `4` | Integer ≥ 3. Maximum row height, including heading, status and preview. Does not truncate context. |
-| `autocompaction.headroom` | `30000` | Integer ≥ 0, in estimated input tokens; must be smaller than input capacity. Larger values start cleanup earlier. |
-| `autocompaction.estimateMultiplier` | `1.3` | Finite number ≥ 1. Conservative fallback/growth multiplier for main guards and automatic helpers, not a manual-summary veto. |
-| `autocompaction.lastResortKeepTokens` | `20000` | Integer ≥ 0. Newest local tokens retained during emergency cleanup. Whole-message/tool-pair boundaries can make the tail larger. |
-| `autocompaction.minRangeTokens` | `10000` | Integer ≥ 0. AUTO_PER_TURN groups contiguous eligible turns until their effective source-content tokens strictly exceed this value. `0` selects the first positive-content range. Does not constrain AUTO_SESSION, prefix fallback, last resort or manual selections. |
-| `autocompaction.splitThresholdTokens` | `100000` | Positive integer ≥ `subturns.minSplitTokens`. AUTO_PER_TURN considers splitting an eligible ordinary turn/subturn strictly above this value. |
-| `autocompaction.maxSubturnTokens` | `50000` | Positive integer ≥ `subturns.minTokens`. Soft automatic part-size target; tool boundaries can force larger parts. |
-| `subturns.minTokens` | `10000` | Positive integer. Hard minimum effective content tokens per resulting part, checked only when splitting. |
-| `subturns.minSplitTokens` | `50000` | Positive integer ≥ twice `subturns.minTokens`. Minimum source size for a manual or automatic split; equality is eligible. |
+| `ui.maxLinesPerTurn` | `4` | Integer ≥ 3. Display lines per row, including heading, status and preview. |
+| `autocompaction.headroom` | `30000` | Integer ≥ 0 and below input capacity. More reserved tokens start cleanup earlier. |
+| `autocompaction.estimateMultiplier` | `1.3` | Number ≥ 1. Fallback and growth multiplier for main requests and automatic helpers. `1` keeps the guard active. |
+| `autocompaction.lastResortKeepTokens` | `20000` | Integer ≥ 0. Newest tokens to retain; whole messages may retain more. `0` exempts no tail but keeps safety checks. |
+| `autocompaction.minRangeTokens` | `10000` | Integer ≥ 0. Only ordinary `AUTO_PER_TURN` ranges must exceed this size. `0` selects the first positive range. |
+| `autocompaction.splitThresholdTokens` | `100000` | Positive integer ≥ `subturns.minSplitTokens`. Only larger turns qualify for automatic splitting. |
+| `autocompaction.maxSubturnTokens` | `50000` | Positive integer ≥ `subturns.minTokens`. Soft automatic part-size target. |
+| `subturns.minTokens` | `10000` | Positive integer. Hard minimum per new part at split time. |
+| `subturns.minSplitTokens` | `50000` | Positive integer ≥ twice `subturns.minTokens`. Minimum source size for any split, inclusive. |
 
-An observed provider/local ratio can exceed the configured multiplier. Setting it to `1` does not disable the guard. A retained tail of `0` requests no exempt tail; source, checkpoint and unsettled-tool safeguards still apply.
+### Limit tool output
 
-### New tool-output previews: `spill`
+**New results (`spill`).** When eligible text from a successful model-requested tool exceeds either limit, the plugin saves it on the server and returns a preview with the file path. Each end fits both budgets without splitting Unicode characters. Notices and paths are extra. Attachments and intermediate results for other tools or Code Mode scripts stay intact.
 
-When the text of a successful model-requested tool result exceeds either limit, the plugin saves the captured text to a server-local file and returns a bounded preview with that path. Non-text attachments remain intact. Intermediate values returned to another tool or Code Mode script are not conversation output; their callers receive the original result.
+**Existing results (`prune`).** Only **Prune tools (large)** uses these limits. `head + tail < threshold` is required. With defaults, results over 3,000 tokens keep up to 1,000 beginning and 500 ending tokens plus omission/path notices. Lowering the threshold to `1500` also requires lowering head or tail. Cuts that save nothing are skipped.
 
-| Parameter | Default | Meaning and constraint |
+| Option | Default | Meaning and constraints |
 | --- | --- | --- |
-| `spill.maxLines` | `2000` | Integer ≥ 2. Trigger and retained beginning/end line budget. |
-| `spill.maxBytes` | `51200` | Integer ≥ 8. Trigger and retained beginning/end UTF-8 byte budget; 51200 is 50 KiB. |
-| `spill.headShare` | `0.5` | Number from 0 through 1. Share of both budgets for the beginning; the rest goes to the end. |
+| `spill.maxLines` | `2000` | Integer ≥ 2. Line limit and combined preview line budget. |
+| `spill.maxBytes` | `51200` | Integer ≥ 8. UTF-8 byte limit and combined preview byte budget (default 50 KiB). |
+| `spill.headShare` | `0.5` | Number from 0 through 1. Fraction of both budgets for the beginning; the end gets the rest. |
+| `prune.threshold` | `3000` | Integer ≥ 1. Only existing results above this local token count qualify. |
+| `prune.head` | `1000` | Integer ≥ 0. Maximum tokens kept at the beginning. |
+| `prune.tail` | `500` | Integer ≥ 0. Maximum tokens kept at the end. |
 
-Each section must fit both budgets. Notices and paths add overhead beyond them. Unicode characters are not split. These settings affect new results, not existing history. Restoring a later prune restores the stored preview, not the external file. Spill files older than seven days are cleaned on startup; they are not permanent archives.
-
-### Existing tool-result pruning: `prune`
-
-These settings apply only to **Prune tools (large)**, not all-output or whole-call deletion. Changing them does not run pruning.
-
-| Parameter | Default | Meaning and constraint |
-| --- | --- | --- |
-| `prune.threshold` | `3000` | Integer ≥ 1. Only results strictly above this local-token count are eligible. |
-| `prune.head` | `1000` | Integer ≥ 0. Maximum beginning tokens retained. |
-| `prune.tail` | `500` | Integer ≥ 0. Maximum ending tokens retained. |
-
-**`head + tail < threshold` is required.** With defaults, a result above 3,000 tokens keeps up to 1,000 beginning and 500 ending tokens, plus omission/path notices. Non-saving reductions are skipped. Lowering the threshold to `1500` also requires lowering head and/or tail.
-
-Inputs and attachments stay intact. Saved operations pin their rule and tokenizer, so configuration or dependency changes do not reinterpret applied cuts. New operations use the current tokenizer; older cuts replay with their original versions. Do not downgrade after writing operations with a tokenizer the older plugin cannot read. Ctrl+E restores one pruning layer.
+Changing options never runs pruning. Saved cuts keep their original rule and tokenizer version.
 
 ### Tokenizer and summary model
 
-| Parameter | Default | Meaning and constraint |
+| Option | Default | Meaning and constraints |
 | --- | --- | --- |
-| `tokenizer.fallbackEncoding` | `"o200k_base"` | `"o200k_base"` or `"cl100k_base"`; used when no override or built-in model mapping applies. |
-| `tokenizer.overrides` | `{}` | Exact `"providerID/modelID"` keys mapped to either supported encoding; overrides built-in mappings. |
-| `summarizer.providerID` | Inherit main provider | Nonempty available provider ID; supply together with `modelID`. |
-| `summarizer.modelID` | Inherit main model | Nonempty model ID under that provider; supply together with `providerID`. |
-| `summarizer.variant` | Inherit effort with main model; otherwise helper model's default | `"default"` or a variant supported by the selected model. |
+| `tokenizer.fallbackEncoding` | `"o200k_base"` | `"o200k_base"` or `"cl100k_base"` when no override or built-in mapping applies. |
+| `tokenizer.overrides` | `{}` | Exact `"providerID/modelID"` keys mapped to either encoding. Overrides built-in mappings. |
+| `summarizer.providerID` | Main provider | Nonblank connected provider ID. Set both IDs or neither. |
+| `summarizer.modelID` | Main model | Nonblank model ID available under that provider. |
+| `summarizer.variant` | Main effort if inherited; otherwise helper default | `"default"` for model default or a supported nonblank variant. Can be set alone. |
 
-Tokenizer overrides change local estimates and pruning, not real model capacity or the provider's tokenizer. Pruning uses the consuming main model's basis; helpers may use another encoding.
+Tokenizer settings affect local estimates and pruning, never provider tokenization or capacity. Pruning uses the main model's encoding; helpers can use another.
 
-Omit `summarizer` or use `{}` to follow the main model and effort. If the session has no explicit model, the inspector uses its most recent assistant model and effort when available. Otherwise, choose a model with **m**. A dedicated helper model without a variant uses its own default, not the main model's effort. You may set only `variant`; `"default"` explicitly selects the model default. Inspector **m/t** choices override these settings locally without rewriting configuration or switching the main model.
-
-Model IDs select existing OpenCode models; they do not configure providers, credentials or output limits. Choose sufficient input capacity for the selected helper scope.
-
-## Forking sessions
-
-Use OpenCode's **/fork**. Fully copied summaries, pruning and deleted ranges stay applied and independently reversible. Ctrl+E in the fork never changes the original session.
-
-Forking at a user message copies history **before** it and puts that prompt in the input box. A summary/deleted range crossing the cutoff opens to its retained earlier content; complete inner layers remain. For example, forking at turn 19 from summaries 1–10 and 11–20 keeps summary 1–10 and turns 11–18, with turn 19 as a draft.
-
-Initialization verifies the source and copied history without writing the source ledger. Afterward the fork survives restart or source-session deletion. OpenCode does not transfer ownership of background jobs to the fork. If a native checkpoint refers to history outside the available window, the plugin can refuse inheritance rather than guess which content was copied. If opening a crossing summary enlarges context, normal budget protection applies.
-
-## Reverting a session
-
-Use OpenCode's **Revert** message action or **/undo**. The selected user message returns to the input box; only preceding history remains effective:
-
-```text
-Before:  summary 1–10, turn 11
-Revert:  turn 8
-After:   turns 1–7, with turn 8 in the input box
-```
-
-Crossing summaries/deletions open to retained content. Complete earlier reductions remain applied and reversible, including in initialized forks and across plugin-created last-resort boundaries. No summarizer runs.
-
-Before submission, **/redo** restores the original view. The inspector can display the staged prefix, but editing is blocked while native undo is staged. Submitting the edited prompt commits the cutoff; the plugin reconciles the retained ledger before the next model request. **/redo cannot undo a committed cutoff.** OpenCode owns [file rollback](https://opencode.ai/docs/snapshots); those file changes can remain committed even if a later provider request fails.
-
-Stopping a response before it produces an answer or runs a tool can return the last prompt to an empty composer. Unlike `/undo`, this commits the cutoff immediately without rolling back files. You can edit and resend the prompt; earlier reductions remain applied.
-
-Open the inspector on intact history before reverting so source provenance is available. The plugin cannot repair already-truncated history lacking that provenance. Changed retained content, interior holes and unfamiliar checkpoint windows are refused. Do not clear metadata or disable the plugin as a repair. Revert/restoration never bypass budget checks.
+Without an explicit session model, the inspector uses the latest assistant model and effort when available. **m/t** override the helper locally without changing configuration or the main model. IDs select existing models; configure providers, credentials and limits in OpenCode.
 
 ## Storage, privacy and limits
 
-- Ledgers and strategies live in OpenCode session metadata. Malformed or foreign state is preserved and refused, never silently reset.
-- Captures, accounting caches, spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/` on the server. The key is derived from the absolute working directory. Only expired spill files are automatically cleaned.
-- Control uses authenticated native RPC, without a separate listener or credential file.
-- Exports contain effective normalized context, not the final provider request. Hidden restoration layers are excluded, but the audit ledger can contain summary revisions and other sensitive text.
-- Native checkpoints are read-only. Historical running/streaming tools must settle before editing. Opaque provider state has additional guards; signed reasoning, encrypted checkpoints and stateful transports are not universally supported.
-- Original history and spills remain. Disabling the plugin exposes stored context again. Pruning/deletion is not secure erasure.
-- There is no automatic repair of damaged summaries, orphan-helper crash recovery, exact billing count, losslessness guarantee or transaction against arbitrary external metadata writers.
-- Do not downgrade to a plugin that cannot read the session's persisted formats. See [persistence rules](docs/contributing/README.md#persistence) and [testing](docs/contributing/README.md#testing).
+- **Session data:** OpenCode metadata stores reductions and strategy. Pruning and deletion leave original messages and spills intact. Disabling the plugin can expose stored context again.
+- **Server files:** Runtime captures, accounting caches, spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/`, keyed by the absolute working directory. Only spills older than seven days are cleaned automatically at startup.
+- **Exports:** **o** saves normalized effective context, not the final provider request. Hidden restoration layers are excluded. Audit history can contain summary revisions and sensitive text; captures can include instructions and tool definitions.
+- **Remote use:** Controls use OpenCode's authenticated RPC without a separate listener or credentials file. The terminal needs access to plugin source. Exports and spills stay on the server.
+- **Editing:** Wait for running shells and streaming tools to finish. Native checkpoints are read-only. Signed reasoning, encrypted checkpoints and stateful transports have limited support. There is no automatic summary repair, orphaned-helper crash recovery or protection against concurrent external metadata writes.
+- **History checks:** Existing saved reductions remain supported. The plugin refuses to apply or reset malformed or foreign data. Changed or missing messages and unverifiable fork or revert boundaries can block replay. Back up before upgrading OpenCode: migrations that merge or discard provider state can invalidate saved fingerprints. Avoid downgrades that cannot read saved formats or tokenizer rules. Never clear metadata or disable the plugin to force recovery.
 
-Provider replay data is read from the current host's `native` fields. The established fingerprint representation remains unchanged so existing saved reductions can replay; content changes still fail validation. Host migrations that merge or discard previously distinct provider state cannot always preserve those fingerprints. Such histories remain refused rather than guessed or reset; keep a backup before upgrading OpenCode and do not clear the ledger to force continuation.
+See [persistence rules](docs/contributing/README.md#persistence) and [testing](docs/contributing/README.md#testing).

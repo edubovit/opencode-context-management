@@ -4,7 +4,7 @@ import { pluginHost } from "../src/host.ts"
 import { mockContext } from "./host-mock.ts"
 import { AGENT, EDIT_AGENT, KEY } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
-import { emptyPolicy, readPolicy } from "../src/context.ts"
+import { emptyPolicy, historyHash, readPolicy } from "../src/context.ts"
 import { nativeSession } from "./native-fixtures.ts"
 import { deferred } from "./async.ts"
 
@@ -252,4 +252,95 @@ test("child initialization refuses unrelated/corrupt ledgers and preserves own l
   mock.sessions.get("ses_child")!.metadata = metadata("ses_child")
   assert.deepEqual((await adapter.host.session("ses_child")).metadata, metadata("ses_child"))
   await adapter.close()
+})
+
+test("cyclic child ancestry stops before revisiting a session and preserves the copied ledger for retry", async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const child = { ...nativeSession("ses_child"), parentID: "ses_a", metadata: { [KEY]: emptyPolicy("ses_native") } }
+  const parent = { ...nativeSession("ses_a"), parentID: "ses_b" }
+  mock.sessions.set(child.id, child)
+  mock.sessions.set(parent.id, parent)
+  mock.sessions.set("ses_b", { ...nativeSession("ses_b"), parentID: parent.id })
+  const original = structuredClone(child)
+  const get = mock.context.session.get
+  const reads: string[] = []
+  mock.context.session.get = async input => {
+    assert.ok(!reads.includes(input.sessionID), "repeated ancestor lookup")
+    reads.push(input.sessionID)
+    return get(input)
+  }
+  await assert.rejects(adapter.host.session(child.id), /cycl/i)
+  assert.deepEqual(reads, [child.id, parent.id, "ses_b"])
+  assert.deepEqual(child, original)
+  mock.context.session.get = get
+  parent.parentID = "ses_native"
+  assert.deepEqual(readPolicy(await adapter.host.session(child.id)), emptyPolicy(child.id))
+})
+
+test("child initialization refuses a malformed ledger that appeared during the final read", async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const child = { ...nativeSession("ses_child"), parentID: "ses_native" }
+  mock.sessions.set(child.id, child)
+  const get = mock.context.session.get
+  mock.context.session.get = async input => {
+    const snapshot = await get(input)
+    child.metadata![KEY] = null
+    return snapshot
+  }
+  await assert.rejects(adapter.nativeSession(child.id), /changed before child initialization/)
+  assert.equal(child.metadata![KEY], null)
+})
+
+test("the native guard runs synchronously at admission and unload drains an admitted metadata write", async () => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  const started = deferred(), release = deferred()
+  let authorized = false
+  const update = mock.context.session.update
+  mock.context.session.update = async input => {
+    started.resolve()
+    assert.equal(authorized, true)
+    await release.promise
+    await update(input)
+  }
+  const write = adapter.host.update("ses_native", { [KEY]: emptyPolicy("ses_native") }, {
+    revision: 0, fingerprint: historyHash([]),
+  }, () => {
+    authorized = true
+    queueMicrotask(() => { authorized = false })
+  })
+  await started.promise
+  let closed = false
+  const closing = adapter.close().then(() => { closed = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const closedBeforeWrite = closed
+  release.resolve()
+  await Promise.all([write, closing])
+  assert.equal(closedBeforeWrite, false)
+  assert.deepEqual(mock.sessions.get("ses_native")!.metadata![KEY], emptyPolicy("ses_native"))
+})
+
+test("native admission rejects a same-revision ledger replacement before authorizing a write", async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const session = mock.sessions.get("ses_native")!
+  const policy = emptyPolicy(session.id)
+  const replacement = { ...policy, epoch: "new-cutoff" }
+  mock.context.session.context = async () => {
+    session.metadata![KEY] = replacement
+    return []
+  }
+  const guard = t.mock.fn()
+  const update = t.mock.method(mock.context.session, "update")
+  await assert.rejects(adapter.host.update(session.id, { [KEY]: policy }, {
+    revision: policy.revision, fingerprint: historyHash([]),
+  }, guard), /policy changed/)
+  assert.equal(guard.mock.callCount(), 0)
+  assert.equal(update.mock.callCount(), 0)
+  assert.deepEqual(readPolicy(session), replacement)
 })
