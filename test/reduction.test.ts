@@ -4,14 +4,15 @@ import { operation, replacementTokens, select, turns } from "../src/context.ts"
 import { generateSummary, summaryPrompt } from "../src/summarize.ts"
 import { messages } from "./fixtures.ts"
 
-test("compact prompt favors preservation and treats 2x–20x as guidance, not an output quota", () => {
+test("the first detailed request prioritizes content and leaves numerical guidance to review", () => {
   const all = turns(messages())
   const prompt = summaryPrompt(operation("compact", [all[0]]), all)
-  assert.match(prompt, /2x.*20x/)
-  assert.match(prompt, /not a target or requirement/)
+  assert.match(prompt, /acceptance criteria/)
+  assert.match(prompt, /proposed, attempted, completed and verified/)
+  assert.match(prompt, /superseded facts/)
   assert.match(prompt, /information-poor|no useful information/)
   assert.match(prompt, /never pad|do not pad/i)
-  assert.doesNotMatch(prompt, /Aim for no more than|locally measured token budget/)
+  assert.doesNotMatch(prompt, /2x|20x|reduction ratio|token budget/)
 })
 
 test("compact band includes exactly 2x and 20x and retries only outside it", async () => {
@@ -39,7 +40,10 @@ test("compact band includes exactly 2x and 20x and retries only outside it", asy
     assert.ok(calls[1].includes(`Your complete replacement size: ${after} tokens`))
     assert.ok(calls[1].includes(`Reduction: x${(before / after).toFixed(2)}`))
     assert.match(calls[1], /not targets or requirements/)
-    assert.match(calls[1], /selected_range/)
+    assert.match(calls[1], /2x.*20x/)
+    assert.ok(calls[1].includes(`selected_range_${base.id}`))
+    assert.match(calls[1], /unsupported claims.*background leakage.*completion status/)
+    assert.match(calls[1], /prior|earlier summaries/)
     assert.doesNotMatch(calls[1], /Question 2|<selected_range_/)
   }
 })

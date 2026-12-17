@@ -3,7 +3,7 @@ import { historyHash, sameIDs } from "./fingerprint.ts"
 import { legacyAutomationSource } from "./history.ts"
 import type { Operation, Policy } from "./ledger.ts"
 import type { Envelope } from "./model.ts"
-import { replacement } from "./operations.ts"
+import { replacement, resolveRevision } from "./operations.ts"
 import { expandBlocks, pruneBlocks } from "./pruning.ts"
 
 export { activeMessages, blockMessages, select, splitAfter, summaryRangeStart, summaryStart, turns, type Block } from "./blocks.ts"
@@ -111,12 +111,9 @@ export class Replay {
       case "expand":
         return expandBlocks(selected, op)
       case "revise": {
-        const block = selected[0]
-        if (selected.length !== 1 || (block.kind !== "compact" && block.kind !== "brief") || !block.summaryID || block.summaryID !== op.targetID)
-          throw new Error("Summary revision target is no longer visible")
+        const revision = resolveRevision(op, selected)
         if (missingEnd) return selected
-        const revised = replacement({ ...op, id: block.summaryID, mode: block.kind }, selected)
-        return [{ ...block, messages: revised.messages }]
+        return [{ ...selected[0], messages: replacement(revision, selected).messages }]
       }
       case "delete":
         if (selected.every(block => block.kind === "deleted")) throw new Error("Selected range is already deleted")

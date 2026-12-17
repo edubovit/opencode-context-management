@@ -74,6 +74,12 @@ Inspect `result.json` under each printed fixture root. Require **`result.passed:
 
 Report the host versions, platform and checks actually run. Synthetic HTTP and terminal tests do not establish live summary quality, capacity, billing or universal signed/opaque transport support. Live-provider testing requires explicit provider, model and request-limit authorization.
 
+### Optional prompt evaluation
+
+`npm run eval:prompts -- /absolute/path/to/opencode provider/model 10 --show` sends ten sequential, potentially billable **stateless** generation requests to the configured OpenCode service. Use a named model (optionally `provider/model#variant`). The command requires the explicit count and runs separately from `check` and `test:integration`. It sends synthetic cases and their generated responses, never a saved session. Omit `--show` for counts and literal checks alone. OpenCode may retry provider errors; the request count is a limit on client calls.
+
+Compare runs using the same model. Inspect attribution, exact constraints and tests, invented outcomes, background leakage, the synthetic secret and injection markers, language, and the answer to the continuation question. Check that the edit changes only the requested value and the merge reconciles the corrected target. Literal checks flag passages for human review; paraphrases can pass or fail them misleadingly. Token counts are local estimates. The stateless API flattens system and user text into one prompt; the isolated host suite checks actual role separation and review history.
+
 ## Architecture
 
 All paths below are relative to `src/`.
@@ -90,7 +96,7 @@ All paths below are relative to `src/`.
 | Request dispatch | `request-hook.ts`, `request-route.ts`, `projection.ts`, `tool-result.ts`, `budget.ts` | Resolve route and account, edit current canonical messages, forecast and record the outgoing request |
 | Automatic cleanup | `autocompaction.ts`, `auto-state.ts`, `auto-plan.ts`, `auto-protection.ts`, `last-resort.ts` | Own a held hook, plan the next step, authorize edits and release or reject the request |
 | Manual edits | `controller.ts`, `ranges.ts`, `compaction.ts`, `subturn-plan.ts` | Resolve selections, plan legal splits, verify snapshots and apply one checked batch |
-| Summary dialogue | `batch.ts`, `summarize.ts`, `summary-editor.ts` | Frozen inputs, parallel attempts, size review, proposals and application |
+| Summary dialogue | `prompts/`, `batch.ts`, `summarize.ts`, `summary-editor.ts` | Prompt text, frozen inputs, parallel attempts, reviews, proposals and application |
 | Counts and files | `tokens.ts`, `metrics.ts`, `status.ts`, `text.ts`, `storage.ts`, `snapshot.ts` | Local estimates, pinned cuts, spill previews, captures, accounting cache and effective exports |
 | Terminal | `tui.tsx`, `inspector-route.tsx`, `inspector.tsx`, `subagents.tsx` | Commands, routes, input ownership and child navigation |
 | Inspector state and display | `inspector-session.ts`, `inspector-content.ts`, `inspector-view.ts`, `inspector-dialogs.tsx`, `batch-progress.tsx` | Refresh, selection, counts, diagnostics, modal controls and progress |
@@ -113,12 +119,14 @@ Read `session.context` in the invoking public Effect hook or RPC context. The Pr
 
 | State | Contract |
 | --- | --- |
-| Session ledger | `opencode_context_manager` metadata; write format **14**, read **7–14** |
+| Session ledger | `opencode_context_manager` metadata; write format **15**, read **7–15** |
 | Strategy and pause notice | Separate metadata; only an in-memory gate owns a live pause |
 | Effective export | Schema **8** |
 | Usage cache | Format **2**; hashes and counts, never request text |
 
 Decode older ledgers in memory. Never reset malformed or foreign state, guess missing proof, rewrite frozen hashes or remove the codecs that saved rules need. Older readers cannot necessarily read new operations. Normal maintenance only appends: `turnEnds`, `subturnOrigins`, `sources` and `epoch` are immutable.
+
+Summary introductions participate in token counts, provider requests and the fingerprints of dependent operations. Format 15 records `summaryFormat: 2` on new compact, brief and revise operations. An absent marker selects the original introduction. Fork and revert reconstruction must retain the latest revision's text and format together. Keep the frozen legacy source and request hashes unchanged.
 
 `historyHash` retains the historical field names and fixed `nativeVersion: 2` discriminator. These are hash inputs, not runtime switches. Do not infer a lost provider payload after a lossy host migration. Track derived visibility, shell status and `retainReasoning` outside the fingerprint. Keep interrupted reasoning when required by replay, and exclude host-omitted parts from counts, helper prompts and exports. The export hash identifies the replay state, not the filtered DTO.
 
@@ -158,6 +166,8 @@ Coalesce initialization and recheck policy, history, location, revert and dispos
 Create standalone helpers without a model or `parentID`. Archive before model selection, deny tool execution and strip both current and chronological tool declarations. Recheck owner location and undo before admission. Only a live, owned manual job skips local capacity rejection. Retired jobs can retry removal but cannot generate.
 
 Freeze one effective snapshot per batch. Only the selected range is source material; isolation controls surrounding context. Detailed mode reviews the complete wrapped replacement outside the inclusive 2×–20× band at most once. Brief mode is single-pass. Validate **every** assistant response associated with the admitted prompt, including extra steered or idle-hook input. Reject failed, empty, unfinished or truncated sequences. A later stop cannot repair an earlier length limit.
+
+The request hook supplies the shared system prompt once. The initial user message contains the mode, source boundaries and permitted background; only a review includes the reduction ratio. Reviews reuse the same dialogue and refer to the original range ID. Edits and last-resort chunks get new delimiters on every call. Budget for the largest phase and check each request before admission.
 
 Lock before asynchronous preflight. Retry failed ranges only and apply a complete batch atomically. Summary edits use a separate summary-only dialogue and require explicit application. Progress belongs to an attempt, not a timestamp. Join deltas by assistant, type and type-relative ordinal; authoritative end text and persisted parts replace overlapping live text. Tokenize joined text with the helper's basis. Progress never authorizes application.
 

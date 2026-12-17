@@ -376,7 +376,10 @@ async function automatic(name: string, userTokens: number, batches: number, padd
     }
     const selected = fallback ? [admission.id] : held.blocks[0].sourceIDs
     const range = selectedRange(helper.wire)
-    if (fallback) assert.equal(range.id, "last_resort")
+    if (fallback) {
+      assert.match(range.id, /^[a-f0-9-]{36}$/)
+      assert.match(JSON.stringify(helper.wire.messages), /LAST-RESORT PREFIX SUMMARY.*ONE-SHOT PREFIX/)
+    }
     for (const id of selected) assert.ok(range.text.includes(id), `Selected source missing: ${id}`)
     for (const message of raw.filter(message => !selected.includes(message.id))) assert.ok(!range.text.includes(message.id), `Unselected source leaked into summary range: ${message.id}`)
     assert.ok(!selected.some(id => !fallback && pause.protectedIDs?.includes(id)))

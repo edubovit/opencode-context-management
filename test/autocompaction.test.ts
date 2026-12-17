@@ -8,7 +8,7 @@ import { Autocompaction } from "../src/autocompaction.ts"
 import { AUTO_KEY, inputBudget, strategy, type Strategy } from "../src/auto-state.ts"
 import { settings, KEY } from "../src/config.ts"
 import { Controller } from "../src/controller.ts"
-import { activeMessages, append, historyHash, operation, readPolicy, splitOperation, turns, project, type Policy } from "../src/context.ts"
+import { activeMessages, append, historyHash, operation, POLICY_VERSION, readPolicy, splitOperation, turns, project, type Policy } from "../src/context.ts"
 import { FALLBACK_BASIS } from "../src/tokens.ts"
 import { protectedMessages } from "../src/history.ts"
 import { pluginHost } from "../src/host.ts"
@@ -504,7 +504,7 @@ for (const mode of ["AUTO_PER_TURN", "AUTO_SESSION"] as const) test(`${mode} las
   const original = structuredClone(data.messages)
   await auto.beforeRequest(data.messages)
   const policy = readPolicy(data.session)
-  assert.equal(policy.version, 14)
+  assert.equal(policy.version, POLICY_VERSION)
   assert.equal(policy.operations.length, 1)
   assert.equal(policy.operations[0].checkpoint, true)
   assert.ok(!policy.operations[0].sourceIDs.includes(original.at(-1)!.info.id))

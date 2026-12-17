@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Message } from "@opencode/ai"
-import { activeMessages, append, blockMessages, emptyPolicy, operation, project, readPolicy, splitAfter, type Operation } from "../src/context.ts"
+import { activeMessages, append, blockMessages, emptyPolicy, operation, POLICY_VERSION, project, readPolicy, splitAfter, type Operation } from "../src/context.ts"
 import { transcriptView } from "../src/normalize.ts"
 import { projectRequest } from "../src/projection.ts"
 import { snapshot } from "../src/snapshot.ts"
@@ -9,6 +9,7 @@ import { summaryPrompt } from "../src/summarize.ts"
 import { KEY } from "../src/config.ts"
 import { policySchema } from "../src/ledger.ts"
 import { nativeFixture } from "./native-fixtures.ts"
+import { legacyOperation } from "./persistence-fixture.ts"
 import { pruneRule } from "./fixtures.ts"
 
 function fixture() {
@@ -166,7 +167,7 @@ test("older, foreign, hidden and overlapping restore targets fail without rewrit
 test("format-9 pruning gains restoration without rewriting old operations or old summary expansion", () => {
   const f = fixture()
   f.save(operation("tool-prune-all", f.blocks()))
-  f.save({ ...operation("brief", [f.blocks()[0]]), summary: "Old summary" })
+  f.save(legacyOperation({ ...operation("brief", [f.blocks()[0]]), summary: "Old summary" }))
   const { pruneTargets: _targets, ...oldExpansion } = operation("expand", f.blocks())
   f.save(oldExpansion)
   const saved = JSON.parse(JSON.stringify({ ...f.policy, version: 9 }))
@@ -176,7 +177,7 @@ test("format-9 pruning gains restoration without rewriting old operations or old
   assert.ok(blocks.every((block) => block.pruning?.length === 1))
   assert.ok(!JSON.stringify(projectRequest(f.native, f.raw, f.canonical, policy)).includes("HEAD_"))
   const next = append(policy, operation("expand", blocks))
-  assert.equal(next.version, 14)
+  assert.equal(next.version, POLICY_VERSION)
   assert.deepEqual(next.operations.slice(0, policy.operations.length), saved.operations)
   assert.equal(JSON.stringify(saved), original)
   assert.deepEqual(projectRequest(f.native, f.raw, f.canonical, next), f.canonical)

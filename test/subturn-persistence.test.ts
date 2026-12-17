@@ -416,7 +416,10 @@ test("format 14 validates cut ownership, ordering, uniqueness and partition-only
   const f = fixture()
   const base = operation("partition", f.blocks())
   const valid = append(f.policy, { ...base, cuts: ["batch_0", "batch_2"] })
-  assert.equal(POLICY_VERSION, 14)
+  const saved = { ...valid, version: 14, subturnOrigins: ["user"] }
+  const original = structuredClone(saved)
+  assert.deepEqual(readPolicy({ id: f.session.id, metadata: { [KEY]: saved } }), { ...original, version: POLICY_VERSION })
+  assert.deepEqual(saved, original)
   assert.equal(policySchema.safeParse(valid).success, true)
   assert.deepEqual(reload(valid), valid)
   for (const cuts of [undefined, [""], ["missing"], ["batch_0", "batch_0"], ["batch_2", "batch_0"], ["batch_3"]]) {
@@ -452,7 +455,7 @@ for (const version of [7, 8, 9, 10, 11, 12, 13]) test(`format ${version} rejects
   const value = { ...legacy.policy, version, ...(version < 9 ? { cursor: legacy.policy.operations.length } : {}) }
   const before = structuredClone(value)
   const migrated = readPolicy({ id: legacy.session.id, metadata: { [KEY]: value } })
-  assert.equal(migrated.version, 14)
+  assert.equal(migrated.version, POLICY_VERSION)
   assert.deepEqual(migrated.operations, legacy.policy.operations)
   assert.deepEqual(reload(migrated), migrated)
   assert.equal(hash(blockMessages(project(activeMessages(legacy.raw), migrated))), legacy.effective)

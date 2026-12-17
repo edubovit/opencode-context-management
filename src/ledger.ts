@@ -3,8 +3,12 @@ import { KEY } from "./config.ts"
 import type { Session } from "./model.ts"
 import { ENCODINGS, TOKENIZER_LIBRARIES } from "./tokens.ts"
 
-export const POLICY_VERSION = 14
+export const POLICY_VERSION = 15
 export type Mode = "tool-prune" | "tool-prune-all" | "tool-delete" | "prune-reason" | "compact" | "brief" | "delete"
+
+export function isSummaryMode(mode: string) {
+  return mode === "compact" || mode === "brief" || mode === "revise"
+}
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
 const encoding = z.enum(ENCODINGS)
@@ -24,7 +28,8 @@ const pruneTargets = z.array(z.object({ operationID: z.string().min(1), sourceID
 const operation = z.object({
   id: z.string().min(1), mode: z.enum(["tool-prune", "tool-prune-all", "tool-delete", "prune-reason", "compact", "brief", "delete", "expand", "revise", "partition"]),
   sourceIDs: ids, beforeHash: z.string().min(1), beforeChars: count, beforeTokens: count, tokenizer, created: count,
-  summary: z.string().refine((text) => text.trim().length > 0, "Empty summary").optional(), rule: rule.optional(), summaryIDs: ids.optional(), targetID: z.string().min(1).optional(),
+  summary: z.string().refine((text) => text.trim().length > 0, "Empty summary").optional(), summaryFormat: z.literal(2).exactOptional(),
+  rule: rule.optional(), summaryIDs: ids.optional(), targetID: z.string().min(1).optional(),
   pruneReason: z.literal(true).optional(), checkpoint: z.literal(true).optional(), pruneTargets: pruneTargets.optional(), deletedIDs: ids.optional(),
   cuts: z.array(z.string().min(1)).optional(),
 }).strict().superRefine((op, ctx) => {
@@ -33,7 +38,9 @@ const operation = z.object({
   if (op.rule && op.mode !== "tool-prune") reject("Only large-output pruning accepts a rule")
   if (op.pruneReason && !["tool-prune", "tool-prune-all", "tool-delete"].includes(op.mode)) reject("Invalid reasoning pruning combination")
   if (op.mode === "tool-delete" && !op.pruneReason) reject("Deleting tools requires pruning reasoning")
-  if (["compact", "brief", "revise"].includes(op.mode) && !op.summary) reject("Missing saved summary")
+  if (isSummaryMode(op.mode)) {
+    if (!op.summary) reject("Missing saved summary")
+  } else if (op.summaryFormat !== undefined) reject("Only summary creation and revision accept a summary format")
   if (op.mode === "revise" && !op.targetID) reject("Missing summary revision target")
   if (op.mode === "expand" && !op.summaryIDs && !op.pruneTargets && !op.deletedIDs) reject("Missing restoration targets")
   if (op.deletedIDs && op.mode !== "expand") reject("Deletion restoration targets require expansion")
@@ -83,15 +90,19 @@ export function readPolicy(session: Pick<Session, "id" | "metadata">): Policy {
   if (!("sessionID" in value) || value.sessionID !== session.id)
     throw new Error("Context-manager ledger belongs to another session or has no owner; original data is preserved")
   if (!("version" in value) || typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 7 || value.version > POLICY_VERSION)
-    throw new Error("Unsupported context-manager ledger; only V2 formats 7–14 are supported. Original data is preserved.")
+    throw new Error(`Unsupported context-manager ledger; only V2 formats 7–${POLICY_VERSION} are supported. Original data is preserved.`)
   if (value.version === POLICY_VERSION) return policySchema.parse(value)
-  if ("subturnOrigins" in value) throw new Error("Subturn provenance requires ledger format 14; original data is preserved")
-  if ("operations" in value && Array.isArray(value.operations) && value.operations.some((op: unknown) =>
-    op !== null && typeof op === "object" && ("cuts" in op || ("mode" in op && op.mode === "partition"))))
-    throw new Error("Structural partitions require ledger format 14; original data is preserved")
-  if (value.version === 13) return policySchema.parse({ ...value, version: POLICY_VERSION })
-  if (value.version === 12) {
-    if ("sources" in value || "epoch" in value) throw new Error("Revert provenance requires ledger format 13")
+  if (value.version < 14 && "subturnOrigins" in value) throw new Error("Subturn provenance requires ledger format 14; original data is preserved")
+  if ("operations" in value && Array.isArray(value.operations)) {
+    for (const op of value.operations) {
+      if (!op || typeof op !== "object") continue
+      if (value.version < 15 && "summaryFormat" in op) throw new Error("Summary format requires ledger format 15; original data is preserved")
+      if (value.version < 14 && ("cuts" in op || op.mode === "partition"))
+        throw new Error("Structural partitions require ledger format 14; original data is preserved")
+    }
+  }
+  if (value.version >= 12) {
+    if (value.version < 13 && ("sources" in value || "epoch" in value)) throw new Error("Revert provenance requires ledger format 13")
     return policySchema.parse({ ...value, version: POLICY_VERSION })
   }
   const saved = z.object({ version: z.union([z.literal(7), z.literal(8), z.literal(9), z.literal(10), z.literal(11)]), sessionID: z.string(), revision: count, cursor: count.optional(), operations: z.array(operation) }).strict().parse(value)

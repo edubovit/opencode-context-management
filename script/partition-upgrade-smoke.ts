@@ -5,6 +5,7 @@ import type { SessionMessageInfo } from "@opencode/client"
 import { KEY, settings } from "../src/config.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
+import { POLICY_VERSION } from "../src/ledger.ts"
 import { nativeFixture } from "../test/native-fixtures.ts"
 import type { fixture } from "./host-fixture.ts"
 
@@ -87,17 +88,17 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
       const current = new Controller(remote.host, sessionID, settings((await remote.load()).settings), remote.artifacts)
       try {
         assert.deepEqual(await ledger(), saved.policy)
-        const verify = async (blocks: typeof saved.blocks, wire: typeof savedWire) => {
+        const verify = async (blocks: typeof saved.blocks, wire: typeof savedWire, persisted?: typeof saved.policy) => {
           const actual = await current.load()
           assert.deepEqual(actual.blocks, blocks)
           assert.equal(actual.fingerprint, original.fingerprint)
           assert.deepEqual(wire.messages[0], oldDefaults.messages[0])
           assert.deepEqual(wire.tools, oldDefaults.tools)
           assert.deepEqual(await probe(), { ...wire, tools: defaults.tools, messages: [defaults.messages[0], ...wire.messages.slice(1)] })
-          assert.deepEqual(await ledger(), actual.policy)
+          assert.deepEqual(await ledger(), persisted ?? actual.policy)
           return actual.policy
         }
-        assert.deepEqual(await verify(saved.blocks, savedWire), saved.policy)
+        assert.deepEqual(await verify(saved.blocks, savedWire, saved.policy), { ...saved.policy, version: POLICY_VERSION })
         await current.restoreRanges([selected])
         const expanded = await verify(pruned.blocks, prunedWire)
         assert.deepEqual(expanded.operations.slice(0, -1), saved.policy.operations)

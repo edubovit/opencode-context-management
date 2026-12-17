@@ -40,6 +40,8 @@ Install from source with OpenCode **>=2.4.3 <3**, Node.js **22+** and npm. There
 
 **Updating:** Upgrade OpenCode first. Configuration and plugin changes can reload live. Update dependencies between sessions, then restart the service and reconnect the terminal so plugin versions match. For [development](docs/contributing/README.md), keep the live installation in a separate frozen clone.
 
+Version 4.10 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. New summaries and edits use a neutral introduction, without implying user approval. Back up before upgrading: older plugin versions cannot read format 15.
+
 ## Select and reduce context
 
 Edit when the session is idle or paused for manual cleanup.
@@ -53,7 +55,7 @@ Edit when the session is idle or paused for manual cleanup.
 | Prune tools (large) | Keep the beginning and end of large results, an omission notice, inputs and attachments. |
 | Prune tools (all) | Replace completed and error results, including attachments, with `[Tool output pruned]`. Keep calls and inputs. |
 | Prune tools (delete) | Remove whole calls and results. Reasoning pruning is required and selected automatically. |
-| Summarize (detailed) | Detailed replacement per range, with at most one size review. |
+| Summarize (detailed) | Detailed replacement per range, with at most one review for size and accuracy. |
 | Summarize (brief) | Shorter, single-pass replacement per range. |
 | Delete | Leave a selectable **DELETED** row. It contributes no messages, placeholder or content tokens. |
 | Split into subturns | Make parts of a long turn independently selectable. |
@@ -98,6 +100,10 @@ Summaries and deletions stay indivisible until expanded. Restoring can raise con
 
 Start with a user message, a subturn or a completed direct shell command (**SHELL**). For a background shell, include its visible completion or later user context. Expansion restores the original placement. Summarizing a continuation subturn does not repeat the original prompt.
 
+Choose **detailed** when you need to continue the work. The helper prioritizes requirements, permissions, corrections and open questions, then decisions, changes, verification results and exact references. It reconciles earlier summaries with later evidence inside the selection. For example, an edit followed by a failed test should retain the failure and its cause if known. A fix outside the selection stays in its original place.
+
+Choose **brief** for a short account of the request, decisive constraints and outcome or blocker. Both modes ask the helper to use the conversation's language, distinguish proposals from verified results and leave unfinished work open. Press **Enter** to check important details before relying on them.
+
 ### Choose what the helper sees
 
 Press **m** for model or **t** for effort. In **c**, choose detailed or brief, then optionally toggle one isolation setting. Each helper receives instructions, its selected range (with attachment descriptions) and this background:
@@ -116,7 +122,7 @@ Isolation persists across summary modes, reviews and retries. Other actions clea
 
 **The whole batch applies automatically** once every draft succeeds and the snapshot passes validation. Ready drafts wait if another fails. Use **m/t** to switch model or effort and **g** to retry only failed ranges. **Esc** cancels helpers or discards a pending batch. A write already in progress may finish.
 
-The screen shows ready/total, status and elapsed time. **Revising: too large / too small** means the first detailed draft fell outside the soft 2×–20× reduction guide. Manual summaries need not save tokens.
+The screen shows ready/total, status and elapsed time. **Revising: too large / too small** means the complete replacement fell outside the soft 2×–20× reduction guide. The same helper gets one chance to check the draft against the selected evidence, correct omissions and tighten or expand the text. A draft inside the band gets no second pass. Manual summaries need not save tokens.
 
 **≈** estimates generated output and reasoning with the helper's tokenizer or fallback, including reviews but excluding input. Ready counts measure only the accepted draft. Estimates can change as fragments join. Buffered output, hidden reasoning or missing updates need not mean a stalled job. Counts are neither billing totals nor time estimates.
 
@@ -129,7 +135,7 @@ Focus a summary and press **Enter**:
 - **e** edits manually; **Ctrl+S** saves and **Esc** cancels.
 - **r** requests a model edit. **Ctrl+O / Ctrl+T** choose model/effort in the request editor. **Ctrl+S** sends the request. Review the proposal, request another change or press **Ctrl+S** again to apply. Leaving the reader discards unapplied proposals.
 
-The edit helper sees only the summary and editing dialogue. Saved revisions have no separate undo. Both types of helper run in separate, archived, tool-free sessions. They neither change new-session model defaults nor trigger follow-ups in the main session.
+The edit helper sees only the summary and editing dialogue. It is asked to preserve unrelated wording, facts and uncertainty, so supply missing evidence in the change request. Saved revisions have no separate undo. Both types of helper run in separate, archived, tool-free sessions. They neither change new-session model defaults nor trigger follow-ups in the main session.
 
 ## Observe subagents
 
@@ -174,6 +180,8 @@ Only `AUTO_PER_TURN` tries to split eligible turns or subturns **above** `splitT
 Normal cleanup protects active work and steered inputs, including fork notices and background results before the latest prompt. After exhausting earlier ranges, `AUTO_PER_TURN` may split an oversized active turn. Only its final subturn stays protected; other active and steered groups keep their protection.
 
 **Last resort:** If normal cleanup falls short, AUTO logs a warning and notifies connected terminals. Separate helpers summarize only the largest safe prefix before the retained tail, even within an unfinished turn. The cut keeps messages, tool pairs and summaries whole. Live instructions and tool definitions stay in place.
+
+If the prefix fits one helper, it gets a single continuation summary. Otherwise helpers extract notes from numbered chunks and merge them in order. Chunk boundaries can fall inside a tool result. The retained tail stays out of all helper requests.
 
 Last resort allows up to **four rounds and 64 requests**. It applies only a complete result that fits. Otherwise AUTO fails without pausing for manual cleanup or sending the oversized request. Try a smaller task, larger model or lower `lastResortKeepTokens`.
 
@@ -310,6 +318,7 @@ When the main session uses OpenAI **Persistent**, helpers inherit the model with
 ## Storage, privacy and limits
 
 - **Session data:** OpenCode metadata stores reductions and strategy. Pruning and deletion leave original messages and spills intact. Disabling the plugin can expose stored context again.
+- **Summary privacy:** Helpers are instructed to omit secret values from their replies. This provides no guaranteed redaction. Selected text and any included background reach the helper model before it answers. Use an appropriate provider and keep sensitive data out of its input.
 - **Server files:** Runtime captures, accounting caches, spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/`, keyed by the absolute working directory. Only spills older than seven days are cleaned automatically at startup.
 - **Exports:** **o** saves normalized effective context before provider conversion. Hidden restoration layers are excluded. Audit history can contain summary revisions and sensitive text; captures can include instructions and tool definitions. OpenCode Desktop's Context panel and JSON export read stored messages and may include material you removed from the effective context.
 - **Other OpenCode features:** Search, memory and `/goal` can read stored history. A goal review can include earlier user excerpts or request native compaction on overflow. Avoid using context edits to hide sensitive data from these features. Standalone Code Mode `llm()` requests carry their own input; session generations with history use the plugin's edits.

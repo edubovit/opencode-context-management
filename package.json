@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-manager",
-  "version": "4.9.0",
+  "version": "4.10.0",
   "private": true,
   "type": "module",
   "engines": { "opencode": ">=2.4.3 <3", "node": ">=22" },
@@ -10,6 +10,7 @@
     "test": "tsx --test test/*.test.ts",
     "test:tui": "node script/test-tui.mjs",
     "check": "npm run typecheck && npm test && npm run test:tui",
+    "eval:prompts": "tsx script/evaluate-prompts.ts",
     "test:integration": "tsx script/test-integration.ts",
     "test:host": "tsx script/host-smoke.ts",
     "test:usage": "tsx script/usage-smoke.ts",

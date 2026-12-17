@@ -1,8 +1,13 @@
-import { append, blockMessages, emptyPolicy, hash, activeMessages, operation, project, splitAfter, type Policy } from "../src/context.ts"
+import { append, blockMessages, emptyPolicy, hash, activeMessages, operation, project, splitAfter, type Operation } from "../src/context.ts"
 import { transcriptView } from "../src/normalize.ts"
 import { projectRequest } from "../src/projection.ts"
 import { nativeFixture } from "./native-fixtures.ts"
 import { FALLBACK_BASIS } from "../src/tokens.ts"
+
+// Drop the marker before replay so dependent operations fingerprint the historical text.
+export function legacyOperation({ summaryFormat: _format, ...op }: Operation): Operation {
+  return op
+}
 
 export function persistenceFixture(checkpoint = false) {
   const { session, native, canonical } = nativeFixture()
@@ -10,8 +15,11 @@ export function persistenceFixture(checkpoint = false) {
   let policy = emptyPolicy(session.id)
   const states: { source: string; request: string }[] = []
   const basis = { ...FALLBACK_BASIS, library: "gpt-tokenizer@4.0.0" as const }
-  const save = (mode: Parameters<typeof operation>[0], selected: ReturnType<typeof project>, extra: Partial<Policy["operations"][number]> = {}) => {
-    const op = { ...operation(mode, selected, mode === "tool-prune" ? { unit: "tokens", threshold: 200, head: 10, tail: 10, encoding: "o200k_base", library: basis.library } : undefined, basis), id: `saved-${states.length}`, created: 100 + states.length, ...extra }
+  const save = (mode: Operation["mode"], selected: ReturnType<typeof project>, extra: Partial<Operation> = {}) => {
+    const op = legacyOperation({
+      ...operation(mode, selected, mode === "tool-prune" ? { unit: "tokens", threshold: 200, head: 10, tail: 10, encoding: "o200k_base", library: basis.library } : undefined, basis),
+      id: `saved-${states.length}`, created: 100 + states.length, ...extra,
+    })
     policy = append(policy, op)
     states.push({ source: op.beforeHash, request: hash(projectRequest(native, raw, canonical, policy)) })
   }

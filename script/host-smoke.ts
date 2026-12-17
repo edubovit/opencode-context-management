@@ -8,9 +8,11 @@ import { SummaryBatch } from "../src/batch.ts"
 import { SummaryEditor } from "../src/summary-editor.ts"
 import { remoteHost } from "../src/control.ts"
 import { settings, KEY, VERSION } from "../src/config.ts"
+import { POLICY_VERSION } from "../src/ledger.ts"
 import { fixture } from "./host-fixture.ts"
 import { ContextManager } from "../src/rpc.ts"
 import { verifyInspector } from "./host-tui.ts"
+import { SUMMARIZER_SYSTEM } from "../src/summarize.ts"
 
 const arguments_ = process.argv.slice(2).filter((value) => !value.startsWith("--"))
 const test = await fixture(arguments_[0], arguments_[1])
@@ -71,7 +73,7 @@ try {
     assert.ok(loaded.runtime?.tools?.some((tool) => tool.id === "fixture_tool"))
     assert.ok(JSON.stringify(loaded.raw).includes("HEAD_FIXTURE") && JSON.stringify(loaded.raw).includes("TAIL_FIXTURE"))
     await controller.prune(loaded.blocks[0].sourceIDs, options)
-    assert.equal((await controller.load()).policy.version, 14)
+    assert.equal((await controller.load()).policy.version, POLICY_VERSION)
     await send(controller, "Immediate next request after context edit")
     const request = JSON.stringify(test.requests.at(-1)?.messages)
     assert.ok(request.includes("BACKGROUND_SHELL_RESULT"))
@@ -201,10 +203,19 @@ try {
     assert.deepEqual((await controller.load()).policy, loaded.policy)
     checks.push("structured refusal despite stop rejects the entire draft, removes the helper and leaves owner policy intact")
   }
+  const startSummary = test.calls.length
   const draft = await controller.summarize("compact", loaded.blocks[0].sourceIDs)
   assert.ok(draft.attempts >= 1 && draft.attempts <= 2)
+  const helpers = test.calls.slice(startSummary)
+  assert.equal(helpers.length, draft.attempts)
+  for (const { wire } of helpers) {
+    assert.equal(wire.messages.filter(message => message.role === "system" && message.content === SUMMARIZER_SYSTEM).length, 1)
+    assert.ok(wire.messages.filter(message => message.role === "user").every(message => !String(message.content).includes(SUMMARIZER_SYSTEM)))
+  }
   await applySummary(controller, draft)
   await send(controller, "Observe compact summary now")
+  assert.match(JSON.stringify(test.requests.at(-1)?.messages), /Summary of earlier conversation/)
+  assert.doesNotMatch(JSON.stringify(test.requests.at(-1)?.messages), /approved summary/)
   assert.match(JSON.stringify(test.requests.at(-1)?.messages), /Context manager compact summary/)
   assert.doesNotMatch(JSON.stringify(test.requests.at(-1)?.messages), /PARTIAL_DRAFT|STRUCTURED_REFUSAL/)
   const summary = (await controller.load()).blocks[0]

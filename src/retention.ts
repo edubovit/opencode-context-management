@@ -100,11 +100,14 @@ export function retainPolicy(raw: Envelope[], inherited: Block[], original: Poli
     block.previous.forEach(retain)
     if (sourceIDs.length !== block.sourceIDs.length) return
     const prior = originals.get((block.summaryID ?? block.deletionID)!)!
-    const summary = block.summaryID ? (revisions.get(block.summaryID) ?? prior).summary : undefined
+    // Rebuilding collapses revisions into one operation. Keep the text and renderer together.
+    const { summary, summaryFormat } = revisions.get(prior.id) ?? prior
+    const { summaryFormat: _default, ...rebuilt } = operation(prior.mode, selected(), undefined, prior.tokenizer)
     save({
-      ...operation(prior.mode, selected(), undefined, prior.tokenizer),
+      ...rebuilt,
       id: hash([sessionID, prior.id, sourceIDs]), created: prior.created,
       ...(summary !== undefined ? { summary } : {}),
+      ...(summaryFormat !== undefined ? { summaryFormat } : {}),
     })
   }
   inherited.forEach(retain)

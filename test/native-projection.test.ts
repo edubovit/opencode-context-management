@@ -4,7 +4,7 @@ import { Message } from "@opencode/ai"
 import { nativeFixture } from "./native-fixtures.ts"
 import { sessionView, transcriptView } from "../src/normalize.ts"
 import { projectRequest, validateNativePolicy } from "../src/projection.ts"
-import { append, emptyPolicy, historyHash, activeMessages, operation, project, readPolicy } from "../src/context.ts"
+import { append, emptyPolicy, historyHash, activeMessages, operation, POLICY_VERSION, project, readPolicy } from "../src/context.ts"
 import { KEY } from "../src/config.ts"
 import { TOKENIZER_ID } from "../src/tokens.ts"
 import { distribution } from "../src/metrics.ts"
@@ -93,7 +93,7 @@ test("V2 accepts only native-format ledgers and refuses inherited/V1 state witho
   assert.throws(() => readPolicy({ ...sessionView(session), metadata: { [KEY]: legacy } }), /Unsupported/)
   assert.equal(legacy.version, 6)
   assert.throws(() => readPolicy({ ...sessionView(session), metadata: { [KEY]: emptyPolicy("ses_parent") } }), /another session/)
-  assert.equal(readPolicy({ ...sessionView(session), metadata: { [KEY]: emptyPolicy(session.id) } }).version, 14)
+  assert.equal(readPolicy({ ...sessionView(session), metadata: { [KEY]: emptyPolicy(session.id) } }).version, POLICY_VERSION)
 })
 
 test("background shell records intentionally omitted by the host do not block saved edits", () => {

@@ -1,4 +1,5 @@
 import { applySummary } from "../test/fixtures.ts"
+import { legacyOperation } from "../test/persistence-fixture.ts"
 import assert from "node:assert/strict"
 import { readFile, writeFile } from "node:fs/promises"
 import { spawnSync } from "node:child_process"
@@ -32,10 +33,10 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
     await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(60000) })
     assert.equal((await info(sessionID)).outcome, "succeeded")
   }
-  const summarize = async (controller: Controller, length: number) => {
+  const summarize = async (controller: Controller, length: number, legacy = false) => {
     const loaded = await controller.load()
     const draft = await controller.summarize("brief", loaded.blocks.slice(0, length).flatMap((block) => block.sourceIDs))
-    await applySummary(controller, draft)
+    await applySummary(controller, legacy ? { ...draft, operation: legacyOperation(draft.operation) } : draft)
   }
   // OpenCode initializes a separate snapshot repository whose template paths can exceed MAX_PATH.
   if (process.platform === "win32") Object.assign(test.env, {
@@ -117,7 +118,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
 
   const legacy = await make("format-12-backfill")
   for (let n = 1; n <= 3; n++) await send(legacy.sessionID, `LEGACY_${n}`)
-  await summarize(legacy, 2)
+  await summarize(legacy, 2, true)
   const { sources: _sources, epoch: _epoch, ...old } = (await legacy.load()).policy
   await test.client.session.update({ sessionID: legacy.sessionID, metadata: { [KEY]: { ...old, version: 12 } } })
   const upgraded = await legacy.load()

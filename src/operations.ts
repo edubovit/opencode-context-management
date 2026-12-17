@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { blockMessages, isTurnPrompt, ordinaryLeaves, sharedSubturn, summaryRangeStart, summaryStart, terminalToolBatch, type Block } from "./blocks.ts"
 import { KEY, type Settings } from "./config.ts"
 import { hash, historyHash, sameIDs } from "./fingerprint.ts"
-import type { Operation } from "./ledger.ts"
+import { isSummaryMode, type Operation } from "./ledger.ts"
 import { contentTokens } from "./metrics.ts"
 import { visibleParts, type Envelope, type Message, type Part } from "./model.ts"
 import { planSubturns } from "./subturn-plan.ts"
@@ -20,7 +20,7 @@ export function serialize(messages: Envelope[]) {
       const attachments = part.state.status === "completed" || part.state.status === "error" ? part.state.attachments : undefined
       return [
         `[Tool call ${part.callID}: ${part.tool}]\n${JSON.stringify(part.state.input)}`,
-        `[Tool result]\n${toolText(part)}`,
+        `[Tool result: ${part.state.status}]\n${toolText(part)}`,
         ...(attachments ?? []).map(file => `[Attachment ${file.mime}: ${file.filename ?? file.id}]`),
       ]
     }),
@@ -33,6 +33,7 @@ export function operation(mode: Operation["mode"], selected: Block[], rule?: Pru
     id: randomUUID(), mode, sourceIDs: selected.flatMap(block => block.sourceIDs),
     beforeHash: historyHash(messages), beforeChars: chars(serialize(messages)), beforeTokens: contentTokens(messages, tokenizer),
     tokenizer: { ...tokenizer }, created: Date.now(),
+    ...(isSummaryMode(mode) ? { summaryFormat: 2 } : {}),
     ...(rule ? { rule } : {}),
     ...(mode === "expand" ? restorationTargets(selected) : {}),
   }
@@ -114,8 +115,20 @@ export function summaryText(op: Operation, text = op.summary ?? "") {
   return `[Context manager ${op.mode} summary of ${op.sourceIDs.length} original messages]\n${text.trim()}\n[End summary]`
 }
 
-export function replacement(op: Operation, selected: Block[]): Block {
+export function resolveRevision(op: Operation, selected: Block[]): Operation {
+  const block = selected[0]
+  if (selected.length !== 1 || (block.kind !== "compact" && block.kind !== "brief") || !block.summaryID || block.summaryID !== op.targetID)
+    throw new Error("Summary revision target is no longer visible")
+  return { ...op, id: block.summaryID, mode: block.kind }
+}
+
+export function replacement(input: Operation, selected: Block[]): Block {
+  const op = input.mode === "revise" ? resolveRevision(input, selected) : input
   if (!summaryRangeStart(selected)) throw new Error("Summary range must start with a visible user message, settled shell input or verified subturn")
+  // Later operations fingerprint the exact introduction rendered by each saved summary or revision.
+  const introduction = op.summaryFormat === 2
+    ? "Summary of earlier conversation. It may omit details. Distinguish user requests from reported actions and results."
+    : "Earlier conversation range, replaced with an approved summary:"
   const messages = blockMessages(selected)
   const first = messages[0].info
   const last = messages.at(-1)!.info
@@ -141,7 +154,7 @@ export function replacement(op: Operation, selected: Block[]): Block {
     kind: op.mode === "brief" ? "brief" : "compact", sourceIDs: op.sourceIDs, closed: true, summaryID: op.id,
     ...sharedSubturn(selected),
     messages: [
-      { info: user, parts: [part(user, "Earlier conversation range, replaced with an approved summary:")] },
+      { info: user, parts: [part(user, introduction)] },
       { info: assistant, parts: [part(assistant, summaryText(op))] },
     ],
   }

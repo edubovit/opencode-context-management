@@ -37,16 +37,16 @@ export function projectContext(native: readonly SessionMessageInfo[], raw: Envel
     const selected = new Set(removed)
     entries = entries.filter(entry => !selected.has(entry))
   }
-  const replace = (op: Operation, selected: Block[], summaryID = op.id) => {
+  const replace = (op: Operation, selected: Block[]) => {
     const removed = selectedEntries(op.sourceIDs)
     // A previous tool deletion may have emptied the entire subturn. Its
     // original incoming wrappers still prove the slot, but are not restored.
     const anchor = removed.length ? removed.reduce((min, entry) => Math.min(min, entry.anchor), Infinity) : omittedAnchor(selected)
-    const normalized = replacement({ ...op, id: summaryID }, selected)
+    const normalized = replacement(op, selected)
     removeEntries(removed)
     entries.push(...normalized.messages.map((message, slot): Entry => ({
       message: Message.make({ id: message.info.id, role: message.info.role, content: message.parts.flatMap(part => part.type === "text" ? [TextPart.make(part.text)] : []) }),
-      sourceIDs: op.sourceIDs, anchor, slot, summaryID, rules: new Map(),
+      sourceIDs: op.sourceIDs, anchor, slot, summaryID: normalized.summaryID, rules: new Map(),
     })))
     return removed
   }
@@ -60,11 +60,7 @@ export function projectContext(native: readonly SessionMessageInfo[], raw: Envel
       removeEntries(removed)
       return
     }
-    if (op.mode === "revise") {
-      const block = selected[0]
-      replace({ ...op, mode: block.kind === "brief" ? "brief" : "compact" }, selected, block.summaryID)
-      return
-    }
+    if (op.mode === "revise") { replace(op, selected); return }
     if (op.mode === "expand") {
       entries = restoreEntries(entries, saved, op, selected)
       return

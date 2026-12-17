@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { Message } from "@opencode/ai"
-import { activeMessages, append, blockMessages, emptyPolicy, operation, project, readPolicy, type Operation } from "../src/context.ts"
+import { activeMessages, append, blockMessages, emptyPolicy, operation, POLICY_VERSION, project, readPolicy, type Operation } from "../src/context.ts"
 import { transcriptView } from "../src/normalize.ts"
 import { projectRequest, validateNativePolicy } from "../src/projection.ts"
 import { Controller } from "../src/controller.ts"
@@ -121,7 +121,7 @@ test("deletion persistence accepts prior ledger 10 without rewriting it and reje
   const saved = JSON.parse(JSON.stringify({ ...f.policy, version: 10 }))
   const before = JSON.stringify(saved)
   const decoded = readPolicy({ id: f.session.id, metadata: { [KEY]: saved } })
-  assert.equal(decoded.version, 14)
+  assert.equal(decoded.version, POLICY_VERSION)
   assert.equal(JSON.stringify(saved), before)
   f.save(operation("delete", [f.blocks()[0]]))
   const restore = operation("expand", [f.blocks()[0]])

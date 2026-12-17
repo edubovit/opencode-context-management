@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { append, blockMessages, emptyPolicy, operation, project, readPolicy, TOOL_OUTPUT_PRUNED, turns } from "../src/context.ts"
+import { append, blockMessages, emptyPolicy, operation, POLICY_VERSION, project, readPolicy, TOOL_OUTPUT_PRUNED, turns } from "../src/context.ts"
 import { selectedModes, toggleMode } from "../src/compaction.ts"
 import { Controller } from "../src/controller.ts"
 import { KEY, settings } from "../src/config.ts"
@@ -60,7 +60,7 @@ test("tool deletion removes complete calls, including pending calls, and reasoni
   assert.ok(pending.type === "tool")
   pending.state = { status: "running", input: { original: "kept in storage" } }
   const policy = append(emptyPolicy("ses_test"), { ...operation("tool-delete", [turns(raw)[0]]), pruneReason: true })
-  assert.equal(readPolicy({ id: "ses_test", metadata: { [KEY]: policy } }).version, 14)
+  assert.equal(readPolicy({ id: "ses_test", metadata: { [KEY]: policy } }).version, POLICY_VERSION)
   const blocks = project(raw, policy)
   assert.deepEqual(blocks[0].messages, raw.slice(0, 2).map((message) => ({ ...message, parts: message.parts.filter((p) => p.type !== "tool" && p.type !== "reasoning") })))
   assert.equal(rangeToolStats(toolStatus([blocks[0]], pruneRule())), "Tools removed · reasoning removed")

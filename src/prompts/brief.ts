@@ -1,0 +1,1 @@
+export const BRIEF = `BRIEF MODE: Give the gist of this excerpt in one sentence or a few short bullets. Keep the request, decisive constraints or corrections, actual outcome and any consequential blocker or unanswered question. Preserve identifiers and numbers that change the meaning. Omit routine steps and examples. A pending request stays pending.`

@@ -1,7 +1,7 @@
 import { applySummary } from "./fixtures.ts"
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readPolicy, turns } from "../src/context.ts"
+import { POLICY_VERSION, readPolicy, turns } from "../src/context.ts"
 import { setupController as setup } from "./controller-fixture.ts"
 
 test("idle unfinished historical turns can be pruned and compacted without changing raw history", async (t) => {
@@ -37,7 +37,7 @@ test("user-only turns get a distinct synthetic summary response and restore exac
   assert.deepEqual(block.sourceIDs, ids)
   assert.deepEqual(block.messages.map((message) => message.info.role), ["user", "assistant"])
   assert.notEqual(block.messages[0].info.id, block.messages[1].info.id)
-  assert.equal(readPolicy(data.session).version, 14)
+  assert.equal(readPolicy(data.session).version, POLICY_VERSION)
   assert.deepEqual(data.messages, original)
   await controller.restoreRanges([ids])
   assert.deepEqual((await controller.load()).blocks[0].messages, original)
