@@ -28,7 +28,7 @@ const make = async () => {
 }
 const send = async (controller: Controller, text: string) => {
   await test.client.session.prompt({ sessionID: controller.sessionID, text })
-  await test.client.session.wait({ sessionID: controller.sessionID })
+  await test.client.experimental.session.wait({ sessionID: controller.sessionID })
   const info = await test.client.session.get({ sessionID: controller.sessionID })
   assert.equal(info.outcome, "succeeded", JSON.stringify(await test.client.session.context({ sessionID: controller.sessionID })))
 }
@@ -46,7 +46,7 @@ try {
   const guardCalls = test.requests.length
   const admitted = await test.client.session.compact(guarded)
   assert.equal(admitted.type, "compaction")
-  await test.client.session.wait(guarded, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait(guarded, { signal: AbortSignal.timeout(45000) })
   const afterGuard = await test.client.session.context(guarded)
   const attempts = afterGuard.filter(message => message.type === "compaction")
   assert.equal(attempts.length, 1)
@@ -101,7 +101,7 @@ try {
   await test.client.session.prompt({ sessionID: interrupted.sessionID, text: "Synthetic failed reasoning attempt" })
   await test.until(async () => (await test.client.session.context({ sessionID: interrupted.sessionID })).some((message) => message.type === "assistant" && message.content.some((part) => part.type === "tool" && part.state.status === "running")), "reasoning-bearing attempt awaiting interruption")
   await test.client.session.interrupt({ sessionID: interrupted.sessionID, resume: false })
-  await test.client.session.wait({ sessionID: interrupted.sessionID })
+  await test.client.experimental.session.wait({ sessionID: interrupted.sessionID })
   let retriedTool = false
   test.respond(() => {
     if (retriedTool) return undefined
@@ -274,7 +274,7 @@ try {
       await applySummary(auto, next)
       await auto.host.auto!.command(auto.sessionID, { action: "resume", pauseID: state.id })
     }
-    await test.client.session.wait({ sessionID: auto.sessionID })
+    await test.client.experimental.session.wait({ sessionID: auto.sessionID })
     assert.equal((await test.client.session.get({ sessionID: auto.sessionID })).outcome, "succeeded")
     assert.equal((await test.client.session.context({ sessionID: auto.sessionID })).filter((message) => message.type === "user").length, beforeUsers + 1)
     assert.ok((await auto.load()).policy.operations.length > 0)
@@ -366,7 +366,7 @@ try {
   const queueDraft = await queued.summarize("brief", queueView.blocks[0].sourceIDs)
   await applySummary(queued, queueDraft)
   await queued.host.auto!.command(queued.sessionID, { action: "resume", pauseID: queuePause.id })
-  await test.client.session.wait({ sessionID: queued.sessionID })
+  await test.client.experimental.session.wait({ sessionID: queued.sessionID })
   const queueHistory = await test.client.session.context({ sessionID: queued.sessionID })
   for (const text of ["ACTIVE_BEFORE_STEER", "STEER_WHILE_PAUSED", "QUEUE_WHILE_PAUSED"]) assert.equal(queueHistory.filter((message) => message.type === "user" && message.text === text).length, 1)
   assert.equal(queueHistory.filter((message) => message.type === "user").length, 4)
@@ -395,7 +395,7 @@ try {
   assert.ok(successor.protectedIDs?.includes(steer.info.id))
   await applySummary(handoff, await handoff.summarize("brief", held.blocks[0].sourceIDs))
   await control.command(interruptedID, { action: "resume", pauseID: successor.id })
-  await test.client.session.wait({ sessionID: interruptedID }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: interruptedID }, { signal: AbortSignal.timeout(45000) })
   const resumed = test.calls.slice(requestsBeforeStop).filter(call => call.scope.sessionID === interruptedID)
   assert.equal(resumed.length, 1)
   const resumedWire = JSON.stringify(resumed[0].wire.messages)
@@ -414,13 +414,13 @@ try {
   await test.client.session.prompt({ sessionID: stopped.sessionID, text: "NATIVE_STOP" })
   await test.until(async () => (await stopped.host.auto!.state(stopped.sessionID)).pause, "native stop gate")
   await test.client.session.interrupt({ sessionID: stopped.sessionID, resume: false })
-  await test.client.session.wait({ sessionID: stopped.sessionID })
+  await test.client.experimental.session.wait({ sessionID: stopped.sessionID })
   await test.until(async () => !(await stopped.host.auto!.state(stopped.sessionID)).pause, "native stop release")
   assert.equal(test.requests.length, stopCalls)
   await test.client.session.prompt({ sessionID: stopped.sessionID, text: "RPC_ABORT" })
   const abortPause = await test.until(async () => (await stopped.host.auto!.state(stopped.sessionID)).pause, "RPC abort gate")
   await stopped.host.auto!.command(stopped.sessionID, { action: "abort", pauseID: abortPause.id })
-  await test.client.session.wait({ sessionID: stopped.sessionID })
+  await test.client.experimental.session.wait({ sessionID: stopped.sessionID })
   assert.equal(test.requests.length, stopCalls)
   checks.push("native Stop and RPC abort revoke actual autocompaction gates without dispatch")
   await test.client.session.switchModel({ sessionID: stopped.sessionID, model: { providerID: "fixture", id: "fixture" } })
@@ -440,7 +440,7 @@ try {
   const orphanCandidate = await rpc.createJob({ sessionID: moved.sessionID, purpose: "summary" }, { location: { directory: test.project } })
   const child = await test.client.session.create({ parentID: moved.sessionID, metadata: { unrelated: "child-value" } })
   await test.client.session.prompt({ sessionID: child.id, text: "MOVE_CHILD_SOURCE" })
-  await test.client.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(45000) })
   const observer = remoteHost(test.client, child.id, true)
   const beforeMove = await observer.load()
   assert.ok(beforeMove.messages.some(m => m.parts.some(p => p.type === "text" && p.text === "MOVE_CHILD_SOURCE")))
@@ -450,7 +450,7 @@ try {
   await mkdir(destination)
   await test.client.session.move({ sessionID: moved.sessionID, directory: destination })
   for (const sessionID of [moved.sessionID, child.id]) {
-    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
+    await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
     await test.until(async () => (await test.client.session.get({ sessionID })).location.directory === destination, "session family move")
   }
   await assert.rejects(rpc.observe({ sessionID: child.id }, { location: { directory: test.project } }), { type: "rejected", message: "Session location changed; reopen the observer" })
@@ -478,7 +478,7 @@ try {
   const altered = { ...test.config, plugins: ["-opencode.provider.*", { package: path.join(test.repo, "src"), options: { autocompaction: { headroom: 2001 }, summarizer: { providerID: "fixture", modelID: "fixture" } } }, path.join(test.repo, "test/host-fixture")] }
   await writeFile(test.configPath, JSON.stringify(altered))
   await test.until(async () => { try { return (await rpc.inspect({ sessionID: stopped.sessionID }, { location: { directory: test.project } })).settings.autocompaction.headroom === 2001 } catch { return false } }, "production plugin reload")
-  await test.client.session.wait({ sessionID: stopped.sessionID })
+  await test.client.experimental.session.wait({ sessionID: stopped.sessionID })
   assert.equal((await stopped.host.auto!.state(stopped.sessionID)).pause, undefined)
   await assert.rejects(stopped.host.auto!.command(stopped.sessionID, { action: "resume", pauseID: oldPause.id }), /no longer active/)
   assert.equal(test.requests.length, stopCalls)
@@ -492,7 +492,7 @@ try {
   await test.client.session.switchModel({ sessionID: synthetic.sessionID, model: { providerID: "fixture", id: "small" } })
   const syntheticCalls = test.requests.length
   await test.client.session.synthetic({ sessionID: synthetic.sessionID, text: "Synthetic-only large context. ".repeat(5000) })
-  await test.client.session.wait({ sessionID: synthetic.sessionID })
+  await test.client.experimental.session.wait({ sessionID: synthetic.sessionID })
   assert.equal(test.requests.length, syntheticCalls)
   assert.equal((await test.client.session.get({ sessionID: synthetic.sessionID })).outcome, "failed")
   checks.push("oversized synthetic-only context fails safely instead of bypassing the budget gate")
@@ -517,7 +517,7 @@ try {
   assert.notEqual(newPause.id, restartPause.id)
   assert.equal(test.requests.length, restartCalls)
   await fresh.host.auto!.command(stopped.sessionID, { action: "abort", pauseID: newPause.id })
-  await test.client.session.wait({ sessionID: stopped.sessionID })
+  await test.client.experimental.session.wait({ sessionID: stopped.sessionID })
   checks.push("real server restart preserves ledger/strategy but replaces pause authority; no raw-context dispatch")
   passed = true
 } finally {

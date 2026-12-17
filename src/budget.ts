@@ -26,7 +26,10 @@ export type BudgetReading = {
   multiplier: number; added: number; removed: number
   reported?: { messageID: string; input: number; output: number }
 }
-export type BudgetIdentity = { scope: string; model: z.infer<typeof modelSchema>; agent: string }
+export type BudgetIdentity = {
+  scope: string; model: z.infer<typeof modelSchema>; agent: string
+  credentialHash?: string; reportsAvailable?: boolean
+}
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 
 function unit(kind: string, id: string, value: unknown, text: string, basis: TokenBasis): BudgetUnit {
@@ -64,7 +67,10 @@ export function budgetUnits(messages: readonly Message[], system: readonly { tex
 export function localTokens(units: readonly BudgetUnit[]) { return units.reduce((sum, item) => sum + item.tokens, 0) }
 
 export function budgetScope(identity: Omit<BudgetIdentity, "scope">, basis: TokenBasis, configuration: unknown) {
-  return hash({ model: { ...identity.model, variant: identity.model.variant ?? "default" }, agent: identity.agent, tokenizer: { encoding: basis.encoding, library: basis.library }, configuration })
+  return hash({
+    model: { ...identity.model, variant: identity.model.variant ?? "default" }, agent: identity.agent,
+    credentialHash: identity.credentialHash, tokenizer: { encoding: basis.encoding, library: basis.library }, configuration,
+  })
 }
 
 function prefix(native: readonly SessionMessageInfo[]) { return { length: native.length, hash: hash(native) } }
@@ -77,6 +83,9 @@ function reported(message: Assistant, identity: BudgetIdentity) {
       message.time.completed === undefined || !message.tokens || message.agent !== identity.agent ||
       message.model.providerID !== identity.model.providerID || message.model.id !== identity.model.id ||
       (message.model.variant ?? "default") !== (identity.model.variant ?? "default")) return
+  // Apply the same check to persisted anchors, pending replies and bootstrap.
+  // An untagged route cannot claim a tagged reply, or vice versa.
+  if ((message.credentialID === undefined ? undefined : hash(message.credentialID)) !== identity.credentialHash) return
   const values = [message.tokens.input, message.tokens.cache.read, message.tokens.cache.write, message.tokens.output, message.tokens.reasoning]
   if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) return
   const input = values[0] + values[1] + values[2]
@@ -94,8 +103,9 @@ function outputUnits(message: Assistant, basis: TokenBasis) {
 }
 
 export function prepareBudget(identity: BudgetIdentity, native: readonly SessionMessageInfo[], current: readonly Message[], system: readonly { text: string }[], tools: Record<string, unknown>, basis: TokenBasis, policy: string, saved?: BudgetState, bootstrap?: (response: Assistant) => { messages: readonly Message[]; policy: string }): BudgetState {
-  const changedScope = saved !== undefined && saved.scope !== identity.scope
-  const state: BudgetState = changedScope ? { version: 2, scope: identity.scope, excludedReports: native.filter((message) => message.type === "assistant").map((message) => message.id) } : saved ? structuredClone(saved) : { version: 2, scope: identity.scope }
+  if (identity.reportsAvailable === false || (saved && saved.scope !== identity.scope))
+    return { version: 2, scope: identity.scope, excludedReports: native.filter(message => message.type === "assistant").map(message => message.id) }
+  const state: BudgetState = saved ? structuredClone(saved) : { version: 2, scope: identity.scope }
   const boundary = native.findLastIndex((message) => message.type === "compaction" && message.status === "completed")
   if (state.anchor) {
     const index = native.findIndex((message) => message.id === state.anchor!.reportID)
@@ -105,7 +115,7 @@ export function prepareBudget(identity: BudgetIdentity, native: readonly Session
   const excluded = new Set(state.excludedReports)
   const index = native.findLastIndex((message, index) => index > boundary && !excluded.has(message.id) && message.type === "assistant" && reported(message, identity) !== undefined)
   const response = native[index]
-  if (response?.type !== "assistant" || changedScope) { delete state.pending; return state }
+  if (response?.type !== "assistant") { delete state.pending; return state }
   if (state.anchor?.reportID === response.id) return state
   const usage = reported(response, identity)!
   const pending = state.pending

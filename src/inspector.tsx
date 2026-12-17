@@ -355,7 +355,7 @@ export function Inspector(props: {
         <Hotkeys api={api} lines={hints()} />
       </box>
     }>{value => value.kind === "summary"
-      ? <SummaryReader api={api} editor={value.editor} choice={choice} modalOpen={() => !!dialog()} pick={openPicker} close={closeSummary} readOnly={readOnly} />
+      ? <SummaryReader api={api} sessionID={sessionID} editor={value.editor} choice={choice} modalOpen={() => !!dialog()} pick={openPicker} close={closeSummary} readOnly={readOnly} />
       : <TurnReader api={api} block={value.block} label={value.label} close={() => setReader(undefined)} />}</Show>
     <Show when={dialog()} keyed>{kind => {
       if (kind === "strategy")

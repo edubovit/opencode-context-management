@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { Message, ToolCallPart } from "@opencode/ai"
+import { Message, ReasoningPart, TextPart, ToolCallPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { append, emptyPolicy, operation, project, activeMessages, type Mode } from "../src/context.ts"
 import { projectRequest, validateNativePolicy } from "../src/projection.ts"
@@ -28,11 +28,11 @@ function fixture() {
     Message.system("Chronological system context without ID"),
     Message.make({ id: "msg_user", role: "user", content: "Question" }),
     Message.make({ id: assistant.id, role: "assistant", content: [
-      { type: "reasoning", text: "REASON", providerMetadata: { fixture: { encrypted: "opaque" } } },
-      ToolCallPart.make({ id: tool.id, name: tool.name, input: tool.state.input, providerMetadata: { fixture: tool.native! } }),
-      { type: "text", text: "ANSWER", providerMetadata: { fixture: { phase: "final" } } },
+      ReasoningPart.make("REASON", { native: { fixture: { encrypted: "opaque" } } }),
+      ToolCallPart.make({ id: tool.id, name: tool.name, input: tool.state.input, native: { fixture: tool.native! } }),
+      TextPart.make("ANSWER", { native: { fixture: { phase: "final" } } }),
     ] }),
-    Message.tool({ id: tool.id, name: tool.name, result: { type: "content", value: tool.state.content }, providerMetadata: { fixture: { resultProof: "result-proof" } } }),
+    Message.tool({ id: tool.id, name: tool.name, result: { type: "content", value: tool.state.content }, native: { fixture: { resultProof: "result-proof" } } }),
     Message.make({ id: "msg_next", role: "user", content: "Next" }),
   ]
   const apply = (mode: Mode, incoming = request, index = 0) => {
@@ -46,6 +46,18 @@ function fixture() {
   return { native, request, tool, assistant, apply }
 }
 
+test("provisional async results cannot authorize editing a selected tool pair", () => {
+  const { request, apply } = fixture()
+  const result = request[3]
+  assert.equal(result.role, "tool")
+  const running = Message.tool({ ...result.content[0], running: true })
+  for (const input of [request.with(3, running), request.toSpliced(3, 0, running)]) {
+    assert.throws(() => apply("tool-prune-all", input), /provisional/)
+    assert.throws(() => apply("delete", input), /provisional/)
+    assert.deepEqual(apply("delete", input, 1), input.slice(0, -1))
+  }
+})
+
 test("all-output projection pairs ID-less results and preserves calls, text metadata and source", () => {
   const { native, request, apply } = fixture()
   const before = JSON.stringify({ native, request })
@@ -55,8 +67,8 @@ test("all-output projection pairs ID-less results and preserves calls, text meta
   const result = output[3].content[0]
   assert.equal(result.type, "tool-result")
   assert.deepEqual(result.result, { type: "text", value: "[Tool output pruned]" })
-  assert.equal(result.providerMetadata, undefined)
-  assert.equal(result.native, undefined)
+  assert.ok(!("providerMetadata" in result))
+  assert.ok(!("native" in result))
   assert.doesNotMatch(JSON.stringify(output), /long output|image\/png/)
 })
 
@@ -137,7 +149,7 @@ test("projection rejects role drift, unknown calls, duplicate results and missin
 
 test("opaque state is refused and failed reasoning is retained while unselected hosted results remain unchanged", () => {
   const { request, assistant, apply } = fixture()
-  assert.throws(() => apply("tool-prune-all", request.map((message) => message.role === "assistant" ? Message.make({ ...message, providerMetadata: { fixture: { opaque: "replay" } } }) : message)), /Opaque/)
+  assert.throws(() => apply("tool-prune-all", request.map((message) => message.role === "assistant" ? Message.make({ ...message, native: { fixture: { opaque: "replay" } } }) : message)), /Opaque/)
   assistant.error = { type: "aborted", message: "interrupted" }
   assert.deepEqual(apply("prune-reason"), request)
   delete assistant.error
@@ -179,22 +191,47 @@ test("hook and constructor metadata are guarded, removed on all-output pruning a
   const index = canonical.findIndex(message => message.role === "tool")
   const wrapper = canonical[index]
   assert.equal(wrapper.role, "tool")
+  const assistant = canonical[index - 1]
+  assert.equal(assistant.role, "assistant")
+  const [reasoning, call, answer] = assistant.content
+  assert.equal(call.type, "tool-call")
+  // Message.tool includes an own native key even when undefined. A hook result has only providerMetadata.
+  const { native: _native, providerMetadata: _providerMetadata, result: original, ...fields } = wrapper.content[0]
   const proof = { fixture: { id: "CURRENT_RESULT" } }
-  for (const metadata of [{ providerMetadata: proof }, { native: proof }, { native: proof, providerMetadata: proof }]) {
-    const result = { ...wrapper.content[0], ...metadata }
+  const hook = { providerMetadata: proof }
+  const constructed = { native: proof }
+  const base = { ...fields, result: original }
+  assert.deepEqual(Message.tool({ ...base, ...hook }).content[0], { ...base, ...constructed })
+  for (const metadata of [
+    hook, constructed, { ...hook, native: undefined }, { ...hook, ...constructed },
+    { ...hook, native: { fixture: { id: "CURRENT_RESULT_NATIVE" } } },
+  ]) {
+    const result = { ...base, ...metadata }
     const input = canonical.with(index, { ...wrapper, content: [result] })
     const before = structuredClone(input)
     const cut = projectRequest(native, raw, input, large)[index].content[0]
     assert.equal(cut.type, "tool-result")
-    assert.match(JSON.stringify(cut.result), /middle omitted/)
-    for (const key of Object.keys(metadata)) assert.deepEqual(Reflect.get(cut, key), proof)
-    assert.doesNotMatch(JSON.stringify(projectRequest(native, raw, input, all)), /CURRENT_RESULT/)
-    assert.deepEqual(projectRequest(native, raw, input, expanded), input)
+    const { result: shortened, ...preserved } = cut
+    assert.match(JSON.stringify(shortened), /middle omitted/)
+    assert.deepEqual(preserved, { ...fields, ...metadata })
+    const replaced = projectRequest(native, raw, input, all)
+    assert.deepEqual(replaced[index].content[0], { ...fields, result: { type: "text", value: "[Tool output pruned]" } })
+    assert.doesNotMatch(JSON.stringify(replaced), /CURRENT_RESULT/)
+    const restored = projectRequest(native, raw, input, expanded)
+    assert.deepEqual(restored, input)
+    assert.equal(restored[index], input[index])
     assert.deepEqual(structuredClone(input), before)
-    const hosted = input.with(index, { ...wrapper, content: [{ ...result, providerExecuted: true }] })
-    assert.throws(() => projectRequest(native, raw, hosted, all), /Opaque provider-executed/)
+    const hostedResult = { ...result, providerExecuted: true }
+    const hosted = input.with(index, { ...wrapper, content: [hostedResult] })
+    const inline = input.toSpliced(index - 1, 2, {
+      ...assistant, content: [reasoning, { ...call, ...metadata, providerExecuted: true }, hostedResult, answer],
+    })
     const opaque = input.map(message => message.role === "assistant" ? { ...message, ...metadata } : message)
-    assert.throws(() => projectRequest(native, raw, opaque, all), /Opaque message-level/)
+    for (const policy of [large, all]) {
+      assert.throws(() => projectRequest(native, raw, hosted, policy), /Opaque provider-executed/)
+      assert.throws(() => projectRequest(native, raw, inline, policy), /Opaque provider-executed/)
+      assert.throws(() => projectRequest(native, raw, opaque, policy), /Opaque message-level/)
+    }
   }
 })
 

@@ -1,8 +1,10 @@
+import { isSessionNotFoundError } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
 import { AGENT, EDIT_AGENT } from "./config.ts"
 import type { HelperPurpose, HelperTrigger, Host } from "./host-contract.ts"
 import { helperResponse } from "./host-response.ts"
 import type { nativeSessions } from "./host-sessions.ts"
+import { requireHelperModel } from "./model.ts"
 
 type HelperRequest = { cancelled: boolean; budgetError?: string; stop: AbortController }
 type HelperJob = {
@@ -29,7 +31,10 @@ export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnTyp
     if (job.removing) return job.removing
     // Keep ownership on failure so cleanup can retry, without reviving the helper.
     retire(job)
-    job.removing = api.remove({ sessionID: id })
+    job.removing = api.remove({ sessionID: id }).catch(error => {
+      // Another client may delete the session before the notification arrives.
+      if (!isSessionNotFoundError(error) || error.sessionID !== id) throw error
+    })
     try {
       await job.removing
       jobs.delete(id)
@@ -86,6 +91,7 @@ export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnTyp
     if (signal.aborted || job?.phase !== "ready" || job.purpose !== purpose)
       throw new Error("Summary helper is not owned by this plugin generation")
     if (job.request) throw new Error("Summary helper already has a pending request")
+    requireHelperModel(choice)
     // An ordinary abort still waits for idle before reuse. Retirement or unload ends the wait.
     const request: HelperRequest = { cancelled: false, stop: new AbortController() }
     const lifetime = AbortSignal.any([signal, request.stop.signal])

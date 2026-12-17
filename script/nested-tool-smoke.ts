@@ -29,7 +29,7 @@ try {
     const { id: sessionID } = await test.client.session.create({ title: name, location: { directory: test.project }, model: { providerID: "fixture", id: "fixture" } })
     test.respond((wire, scope) => scope.sessionID === sessionID && !wire.messages.some(m => m.role === "tool") ? { tool: { name, input: {} } } : undefined)
     await test.client.session.prompt({ sessionID, text: "Run the requested fixture tool" })
-    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
+    await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
     assert.equal((await test.client.session.get({ sessionID })).outcome, "succeeded")
     const messages = await test.client.session.context({ sessionID })
     const calls = messages.flatMap(m => m.type === "assistant" ? m.content.filter(p => p.type === "tool") : [])

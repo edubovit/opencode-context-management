@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { rpcCall as call, serverFixture as setup } from "./server-fixture.ts"
 import { Autocompaction } from "../src/autocompaction.ts"
-import { KEY, settings } from "../src/config.ts"
+import { KEY, settings, VERSION } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
 import { emptyPolicy, hash } from "../src/context.ts"
 import { nativeFixture, nativeSession } from "./native-fixtures.ts"
@@ -85,6 +85,27 @@ async function connected(t: Parameters<typeof setup>[0], readOnly: boolean) {
   const controller = new Controller(remote.host, "ses_native", settings(), remote.artifacts)
   return { mock, calls, remote, controller }
 }
+
+test("reconnected inspectors resolve the current client and recheck the plugin version on refresh", async () => {
+  const calls: string[] = []
+  const connect = (directory: string, version: string) => ({
+    session: { get: async () => ({ location: { directory } }) },
+    rpc: () => ({ inspect: async (_: unknown, options: { location: { directory: string } }) => {
+      assert.equal(options.location.directory, directory)
+      calls.push(directory)
+      return { version }
+    } }),
+  }) as unknown as OpenCodeClient
+  let client = connect("first", VERSION)
+  const remote = remoteHost(() => client, "ses_native")
+  await remote.load()
+  client = connect("second", "old")
+  await assert.rejects(remote.load(), /versions differ/)
+  client = connect("reloaded", VERSION)
+  await Promise.all([remote.load(), remote.load()])
+  assert.deepEqual(calls, ["first", "second", "reloaded"])
+  await remote.close()
+})
 
 test("the writable inspector gets history and AUTO state from the same response, with fresh checks for edits", async t => {
   const { calls, controller, remote, mock } = await connected(t, false)

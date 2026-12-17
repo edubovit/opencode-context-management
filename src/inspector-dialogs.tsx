@@ -2,7 +2,7 @@
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal } from "solid-js"
 import { STRATEGIES, type Pause, type Strategy } from "./auto-state.ts"
-import type { Model, ModelChoice } from "./model.ts"
+import { persistentMode, type Model, type ModelChoice } from "./model.ts"
 import { inputBlocked, type InspectorUI } from "./ui.ts"
 
 export type Picker = "model" | "effort"
@@ -19,9 +19,11 @@ function modelOptions(kind: Picker, models: Model[], current?: ModelChoice) {
       }))
   }
   if (!current) return []
-  const variants = models.find(active)?.variants ?? []
-  return ["default", ...variants.map(variant => variant.id).filter(id => id !== "default")].map(variant => ({
-    name: variant === "default" ? "Default" : variant,
+  const model = models.find(active)
+  const variants = model?.variants.map(variant => variant.id).filter(id => id !== "default" && !persistentMode(current.providerID, id)) ?? []
+  const defaultLabel = model?.defaultVariant && variants.includes(model.defaultVariant) ? `Default (${model.defaultVariant})` : "Default"
+  return ["default", ...variants].map(variant => ({
+    name: variant === "default" ? defaultLabel : variant,
     description: variant === "default" ? "Use the model default" : "Model-supported reasoning or configuration variant",
     value: { ...current, variant },
   }))

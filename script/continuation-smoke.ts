@@ -35,7 +35,7 @@ try {
   parent = (await test.client.session.create({ location: { directory: test.project }, title: "Background continuation", model: { providerID: "fixture", id: "fixture" } })).id
   cm = await controller()
   await test.client.session.prompt({ sessionID: parent, text: "Run two background children and finish the primary work" })
-  await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
   await test.until(() => children.filter(Boolean).length === 2, "two child responses paused")
   assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
   for (const id of children) assert.equal((await test.client.session.context({ sessionID: id })).some(m => m.type === "idle"), false)
@@ -55,9 +55,9 @@ try {
   for (let index = 0; index < gates.length; index++) {
     const start = requests().length
     gates[index].resolve()
-    await test.client.session.wait({ sessionID: children[index] }, { signal: AbortSignal.timeout(60000) })
+    await test.client.experimental.session.wait({ sessionID: children[index] }, { signal: AbortSignal.timeout(60000) })
     await test.until(() => requests().length >= start + 2, "automatic parent continuation and next tool step")
-    await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
+    await test.client.experimental.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
     assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
     const next = requests()[start].wire
     assert.match(String(next.messages.find(m => m.role === "tool")!.content), /middle omitted from tool output/)
@@ -78,13 +78,13 @@ try {
   cm = await controller()
   assert.deepEqual((await cm.load()).policy, saved)
   await test.client.session.synthetic({ sessionID: parent, text: "AFTER_RESTART" })
-  await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
   const retained = requests().at(-1)!.wire.messages
   assert.match(String(retained.find(m => m.role === "tool")!.content), /middle omitted from tool output/)
   await cm.restoreRanges([ids])
   await test.client.session.synthetic({ sessionID: parent, text: "AFTER_RESTORE" })
-  await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
   const restored = requests().at(-1)!.wire.messages
   assert.equal(restored.find(m => m.role === "tool")!.content, originalTool)

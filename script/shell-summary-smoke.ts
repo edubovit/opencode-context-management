@@ -17,7 +17,7 @@ try {
       { id: `msg_shell_${background}`, type: "shell", shellID: `sh_fixture_${background}`, command: "echo SHELL_INPUT_MARKER", status: "exited", time: { created: 1, completed: 2 }, metadata: { background }, output: { output: "SHELL_OUTPUT_MARKER", cursor: 0, size: 19, truncated: false } },
       ...(background ? [{ id: "msg_completion", type: "synthetic", text: "Completed shell: SHELL_OUTPUT_MARKER", time: { created: 3 } }] : []),
     ]
-    const session = await test.client.session.import({ info: source, messages: JSON.parse(JSON.stringify(messages)), location: { directory: test.project } })
+    const session = await test.client.experimental.session.import({ info: source, messages: JSON.parse(JSON.stringify(messages)), location: { directory: test.project } })
     const remote = remoteHost(test.client, session.id)
     const inspected = await remote.load()
     const controller = new Controller(remote.host, session.id, settings(inspected.settings), remote.artifacts)
@@ -27,7 +27,7 @@ try {
     await applySummary(controller, draft, "SHELL_SUMMARY_MARKER")
     const send = async () => {
       await test.client.session.prompt({ sessionID: session.id, text: "Continue after context edit" })
-      await test.client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(45000) })
+      await test.client.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(45000) })
       assert.equal((await test.client.session.get({ sessionID: session.id })).outcome, "succeeded")
       return JSON.stringify(test.requests.at(-1))
     }

@@ -5,6 +5,7 @@ import { Autocompaction } from "./autocompaction.ts"
 import type { AutoWarning } from "./auto-state.ts"
 import { AGENT, EDIT_AGENT, settings, type Settings } from "./config.ts"
 import { pluginHost, type PluginContext } from "./host.ts"
+import { withHistoryContext } from "./host-runtime.ts"
 import { requestHooks } from "./request-hook.ts"
 import { errorMessage } from "./rpc.ts"
 import { registerControl, type LiveProgress } from "./server-rpc.ts"
@@ -67,12 +68,6 @@ export async function setupServer(
           updateProgress(live.parts, assistantMessageID, kind, ordinal, text, live.tokenizer, "text" in event.data)
           break
         }
-        case "session.viewed":
-          if (event.location?.directory === ctx.location.directory)
-            void adapter.nativeSession(event.data.sessionID).catch(error => {
-              if (!stop.signal.aborted) console.error("Context manager revert reconciliation:", errorMessage(error))
-            })
-          break
         case "session.execution.interrupted":
         case "session.execution.failed":
         case "session.execution.succeeded":
@@ -157,6 +152,6 @@ export default Plugin.define({
     yield* fromPromise({
       id: "context-manager",
       setup: context => setupServer(context, undefined, warning => Effect.runPromiseWith(runtime)(Effect.logWarning("Context manager last resort:", warning))),
-    }).effect(ctx)
+    }).effect(withHistoryContext(ctx))
   }),
 })

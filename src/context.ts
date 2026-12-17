@@ -1,5 +1,6 @@
-import { blockMessages, joinOrdinary, sharedSubturn, sliceOrdinary, terminalToolBatch, turns, type Block } from "./blocks.ts"
+import { blockMessages, isTurnPrompt, joinOrdinary, sharedSubturn, sliceOrdinary, terminalToolBatch, turns, type Block } from "./blocks.ts"
 import { historyHash, sameIDs } from "./fingerprint.ts"
+import { legacyAutomationSource } from "./history.ts"
 import type { Operation, Policy } from "./ledger.ts"
 import type { Envelope } from "./model.ts"
 import { replacement } from "./operations.ts"
@@ -35,7 +36,7 @@ export class Replay {
     const retained = new Set(policy.subturnOrigins)
     this.blocks = turns(structuredClone(active)).flatMap(block => {
       const first = block.messages[0].info
-      if (first.role === "user" && first.kind === "user") {
+      if (isTurnPrompt(first)) {
         for (const id of block.sourceIDs) this.origins.set(id, first.id)
         if (retained.delete(first.id)) block.subturn = { originID: first.id }
       }
@@ -96,9 +97,13 @@ export class Replay {
   }
 
   private verify(op: Operation, selected: Block[]) {
-    if (!sameIDs(selected.flatMap(block => block.sourceIDs), op.sourceIDs) ||
-        (historyHash(blockMessages(selected)) !== op.beforeHash && !op.sourceIDs.some(id => this.unavailable?.has(id))))
-      throw new Error("Saved range content changed. Restore the original host history before continuing.")
+    if (sameIDs(selected.flatMap(block => block.sourceIDs), op.sourceIDs)) {
+      const messages = blockMessages(selected)
+      if (historyHash(messages) === op.beforeHash || op.sourceIDs.some(id => this.unavailable?.has(id))) return
+      const legacy = messages.map(legacyAutomationSource)
+      if (legacy.some((message, i) => message !== messages[i]) && historyHash(legacy) === op.beforeHash) return
+    }
+    throw new Error("Saved range content changed. Restore the original host history before continuing.")
   }
 
   private edit(op: Operation, selected: Block[], missingEnd: boolean): Block[] {

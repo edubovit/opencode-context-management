@@ -5,6 +5,13 @@ import { setTimeout } from "node:timers/promises"
 export default Plugin.define({
   id: "context-manager-test-tools",
   async setup(ctx) {
+    await ctx.session.hook("context", event => {
+      const last = event.messages.at(-1)
+      if (last?.role !== "user" || !last.content.some(part => part.type === "text" && part.text === "First request after pruning restoration")) return
+      const restored = event.messages.filter(message => message.id === "msg_only_reasoning")
+      if (restored.length !== 1 || !restored[0].content.some(part => part.type === "reasoning" && part.text === "FINISHED_REASONING_ONLY"))
+        throw new Error("Missing reasoning-only assistant at the canonical hook after restoration")
+    })
     await ctx.tool.transform((tools) => tools.add({
       name: "fixture_tool", description: "Return synthetic output", input: { type: "object", properties: { small: { type: "boolean" }, image: { type: "boolean" } } }, options: { codemode: false },
       execute: async (input) => input && typeof input === "object" && "image" in input && input.image === true

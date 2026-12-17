@@ -1,4 +1,4 @@
-import { effectiveMessages, requireNoUndo, type Model, type ModelChoice, type Session } from "./model.ts"
+import { effectiveMessages, requireHelperModel, requireNoUndo, summaryModel, type Model, type ModelChoice, type Session } from "./model.ts"
 import { KEY, type Settings } from "./config.ts"
 import { Replay, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { requireSiblings } from "./operations.ts"
@@ -12,7 +12,7 @@ import { tokenBasis, type TokenBasis } from "./tokens.ts"
 import { lastReportedUsage } from "./metrics.ts"
 import { resolveRanges } from "./ranges.ts"
 import { revertPolicy } from "./revert.ts"
-import type { AutoState, Expected } from "./auto-state.ts"
+import { inputBudget, type AutoState, type Expected } from "./auto-state.ts"
 import { summaryProgress } from "./summary-progress.ts"
 import type { HelperPurpose, HelperTrigger, Host, SessionSnapshot } from "./host-contract.ts"
 
@@ -264,13 +264,7 @@ export class Controller {
   }
 
   defaultModel(loaded: Loaded): ModelChoice | undefined {
-    const model = sessionModel(loaded.session, loaded.raw, loaded.models)
-    if (!model && !this.config.summarizer.modelID) return undefined
-    return {
-      providerID: this.config.summarizer.providerID ?? model!.providerID,
-      modelID: this.config.summarizer.modelID ?? model!.modelID,
-      variant: this.config.summarizer.variant ?? (this.config.summarizer.modelID ? undefined : model?.variant),
-    }
+    return summaryModel(sessionModel(loaded.session, loaded.raw, loaded.models), this.config.summarizer)
   }
 
   private beginWork() {
@@ -281,6 +275,7 @@ export class Controller {
   }
 
   private async resolveModel(choice: ModelChoice) {
+    requireHelperModel(choice)
     if (!choice.providerID || !choice.modelID) throw new Error("Choose a compaction model first")
     const model = (await this.host.models()).find((m) => m.id === choice.modelID && m.providerID === choice.providerID)
     if (!model) throw new Error("Summarizer model is unavailable; select a connected provider/model")
@@ -292,16 +287,16 @@ export class Controller {
   private async request(choice: ModelChoice, model: Model, text: string) {
     if (this.cancelled) throw new Error("Summary cancelled")
     await this.requireIdle()
+    const basis = tokenBasis(choice, model, this.config.tokenizer)
     if (this.trigger === "auto") {
+      const { inputLimit } = inputBudget(model, 0)
       const history = this.job ? await this.host.messages(this.job) : []
-      const basis = tokenBasis(choice, model, this.config.tokenizer)
       const estimate = inputEstimate(text, basis, history, SUMMARIZER_SYSTEM)
-      const limit = model.limit.input || model.limit.context
-      if (!limit || estimate > limit)
-        throw new Error(`Automatic summary conversation may not fit summarizer: estimated ${estimate} input tokens, input limit ${limit || "unknown"}.`)
+      if (estimate > inputLimit)
+        throw new Error(`Automatic summary conversation may not fit summarizer: estimated ${estimate} input tokens, input limit ${inputLimit}.`)
     }
     if (this.cancelled) throw new Error("Summary cancelled")
-    this.jobTokenizer = tokenBasis(choice, model, this.config.tokenizer)
+    this.jobTokenizer = basis
     this.job ??= await this.host.createJob(this.purpose, this.sessionID, this.trigger)
     if (this.cancelled) throw new Error("Summary cancelled")
     const summary = (await this.host.generate(this.job, choice, text, this.purpose)).trim()

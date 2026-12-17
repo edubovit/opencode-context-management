@@ -1,5 +1,6 @@
 import type { ModelInfo, SessionInfo, SessionMessageInfo, ToolContent } from "@opencode/client"
 import { hash } from "./fingerprint.ts"
+import { isPersistentReminder, isTaskInput } from "./history.ts"
 import type { Envelope, FilePart, Model, Part, Session, ToolPart, Usage } from "./model.ts"
 
 const zero = (): Usage => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
@@ -20,21 +21,23 @@ export function retainsReasoning(message: Extract<SessionMessageInfo, { type: "a
 }
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
+export type ReplayTarget = Assistant["model"] & { credentialHash?: string }
 
 // Visibility only; native parts and their saved replay fingerprints remain intact.
-export function omittedContent(message: Assistant, model?: SessionInfo["model"]) {
+export function omittedContent(message: Assistant, model?: ReplayTarget) {
   const cut = message.error !== undefined || message.finish === undefined
   const ran = (part: Assistant["content"][number]) => part.type === "tool" && (part.time.ran !== undefined || part.state.status === "completed")
   const last = message.error && message.error.type !== "aborted"
     ? message.content.findLastIndex(part => part.type === "tool" && !part.executed && ran(part)) : message.content.length - 1
   const sameModel = !model || (message.model.providerID === model.providerID && message.model.id === model.id)
+  const changedAccount = model?.credentialHash && message.credentialID && hash(message.credentialID) !== model.credentialHash
   const omitted = new Set<Assistant["content"][number]>()
   let followedByOutput = false
   for (let i = message.content.length - 1; i >= 0; i--) {
     const part = message.content[i]
     if (i > last) omitted.add(part)
     else if (part.type === "reasoning") {
-      if ((cut && !followedByOutput) || (!part.text && !(sameModel && part.native))) omitted.add(part)
+      if ((cut && !followedByOutput) || (!part.text && !(sameModel && !changedAccount && part.native))) omitted.add(part)
     } else if (part.type === "text") {
       if (part.text.trim()) followedByOutput = true
       else if (cut || !part.text) omitted.add(part)
@@ -71,6 +74,7 @@ export function modelView(value: ModelInfo): Model {
     modelID: value.modelID, package: value.package, ...(value.canonical ? { canonical: value.canonical } : {}),
     limit: { context: value.limit.context, output: value.limit.output, ...(value.limit.input ? { input: value.limit.input } : {}) },
     variants: value.variants.map(({ id }) => ({ id })),
+    ...(value.experimental?.defaultVariant ? { defaultVariant: value.experimental.defaultVariant } : {}),
   }
 }
 
@@ -79,9 +83,9 @@ export function transcriptView(session: SessionInfo, messages: readonly SessionM
     const base = { id: message.id, sessionID: session.id, agent: session.agent ?? "build", kind: message.type, sourceHash: hash(sourceMessage(message)), time: { created: message.time.created } }
     const model = session.model ?? { providerID: "", id: "" }
     const partBase = (index: string | number) => ({ id: `${message.id}:${index}`, messageID: message.id, sessionID: session.id })
-    if (message.type === "user") return {
+    if (isTaskInput(message)) return {
       info: { ...base, role: "user" as const, model: { providerID: model.providerID, modelID: model.id, variant: model.variant ?? undefined } },
-      parts: [
+      parts: message.type === "synthetic" ? [{ ...partBase("text"), type: "text" as const, text: message.text }] : [
         ...(message.text ? [{ ...partBase("text"), type: "text" as const, text: message.text }] : []),
         ...(message.files ?? []).map((file, index): Part => {
           const name = file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")
@@ -133,9 +137,10 @@ export function transcriptView(session: SessionInfo, messages: readonly SessionM
       : message.type === "shell" ? `[Shell ${message.command}]\n${message.output?.output ?? ""}`
       : message.type === "compaction" ? (message.status === "completed" ? `${message.summary}\n${typeof message.metadata?.recent === "string" ? message.metadata.recent : ""}` : `[Native compaction ${message.status}]`)
       : `[${message.type}]`
+    const kind = isPersistentReminder(message) ? "system" : message.type
     return {
-      info: { ...base, role: "assistant" as const, providerID: model.providerID, modelID: model.id, cost: 0, tokens: zero(), ...(message.type === "shell" ? { shell: { settled: message.status !== "running" && message.time.completed !== undefined, background: message.metadata?.background === true } } : {}) },
-      parts: [{ ...partBase("context"), type: "context" as const, category: message.type === "skill" ? "skill" as const : message.type === "shell" ? "shell" as const : message.type === "synthetic" ? "synthetic" as const : "system" as const, text }],
+      info: { ...base, kind, role: "assistant" as const, providerID: model.providerID, modelID: model.id, cost: 0, tokens: zero(), ...(message.type === "shell" ? { shell: { settled: message.status !== "running" && message.time.completed !== undefined, background: message.metadata?.background === true } } : {}) },
+      parts: [{ ...partBase("context"), type: "context" as const, category: kind === "skill" || kind === "shell" || kind === "synthetic" ? kind : "system" as const, text }],
     }
   })
 }

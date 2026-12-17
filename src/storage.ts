@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { hash } from "./fingerprint.ts"
 import type { ModelChoice } from "./model.ts"
 import { budgetStateSchema, type BudgetState, type BudgetReading } from "./budget.ts"
+import type { inputBudget } from "./auto-state.ts"
 
 export type RuntimeCapture = {
   time: number
@@ -17,6 +18,7 @@ export type RuntimeCapture = {
   tools?: { id: string; description: string; parameters: unknown }[]
   warnings: string[]
   budget?: BudgetReading
+  limits?: ReturnType<typeof inputBudget>
 }
 
 export type Artifacts = Pick<Storage, "capture" | "write">

@@ -16,7 +16,7 @@ export function Subagents(props: { api: InspectorUI; client: OpenCodeClient; ses
   const back = () => parents().length > 1 ? setParents(parents().slice(0, -1)) : props.api.ui.router.navigate({ type: "session", sessionID: props.sessionID })
   return <Show when={selected()} keyed fallback={
     <Show when={parents().at(-1)} keyed>{id => {
-      const remote = remoteHost(props.client, id, true)
+      const remote = remoteHost(() => props.client, id, true)
       onCleanup(() => { void remote.close() })
       return <ChildList api={props.api} load={remote.children} open={setSelected} descend={descend} back={back} />
     }}</Show>

@@ -29,7 +29,7 @@ const make = async (strategy: "MANUAL" | "AUTO_PER_TURN" | "AUTO_SESSION" = "MAN
 }
 const send = async (id: string, text: string) => {
   await test.client.session.prompt({ sessionID: id, text })
-  await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(45000) })
 }
 const accounting = async (controller: Controller) => (await controller.load()).runtime?.budget
 const noHelpers = (input: { messages: unknown }) => /<selected_range_|Only the supplied summary/.test(JSON.stringify(input.messages))
@@ -70,7 +70,7 @@ try {
       assert.equal(reduced.accounting?.reported?.messageID, response.id, "Helper reports cannot replace the parent's frozen usage anchor")
       await controller.host.auto!.command(controller.sessionID, { action: "resume", pauseID: pause.id })
     }
-    await test.client.session.wait({ sessionID: controller.sessionID })
+    await test.client.experimental.session.wait({ sessionID: controller.sessionID })
     assert.equal((await test.client.session.get({ sessionID: controller.sessionID })).outcome, "succeeded")
     assert.ok((await controller.load()).policy.operations.length > 0)
     const snapshot = JSON.parse(await readFile(await controller.dump(test.hostVersion), "utf8"))
@@ -119,7 +119,7 @@ try {
   assert.equal(test.requests.length, heldRequests, "Restoring pruning cannot dispatch a model or bypass the held gate")
   await pruning.prune(pruneIDs, { reasoning: false, tools: "large" })
   await pruning.host.auto!.command(pruning.sessionID, { action: "resume", pauseID: prunePause.id })
-  await test.client.session.wait({ sessionID: pruning.sessionID })
+  await test.client.experimental.session.wait({ sessionID: pruning.sessionID })
   assert.match(JSON.stringify(test.requests.at(-1)?.messages), /middle omitted/)
   checks.push("large-output pruning lowers a provider-based pause enough to resume without a stale-usage floor")
   checks.push("pruning restoration returns to the same provider anchor, blocks oversized resume, and makes no model request")
@@ -143,7 +143,7 @@ try {
   assert.equal(test.requests.length, deletionRequests)
   await deleting.deleteRanges([deletionIDs])
   await deleting.host.auto!.command(deleting.sessionID, { action: "resume", pauseID: deletionPause.id })
-  await test.client.session.wait({ sessionID: deleting.sessionID })
+  await test.client.experimental.session.wait({ sessionID: deleting.sessionID })
   assert.equal((await test.client.session.get({ sessionID: deleting.sessionID })).outcome, "succeeded")
   assert.doesNotMatch(JSON.stringify(test.requests.at(-1)?.messages), /DELETE_USAGE_SOURCE/)
   const deletionStored = await test.client.session.context({ sessionID: deleting.sessionID })
@@ -181,7 +181,7 @@ try {
   assert.ok(toolPause.accounting!.added > 0)
   assert.ok(toolPause.accounting!.local < toolPause.threshold && toolPause.tokens > toolPause.threshold)
   await tools.host.auto!.command(tools.sessionID, { action: "abort", pauseID: toolPause.id })
-  await test.client.session.wait({ sessionID: tools.sessionID })
+  await test.client.experimental.session.wait({ sessionID: tools.sessionID })
   checks.push("tool continuation includes new local results that previous provider usage did not measure")
 
   test.usage((wire) => noHelpers(wire) ? undefined : { input: 10000, output: 800, cached: 6000, written: 1000, reasoning: 700 })
@@ -195,7 +195,7 @@ try {
   assert.equal(persisted.accounting?.source, "provider-matched")
   assert.equal(persisted.accounting?.reported?.input, 10000)
   await fresh.host.auto!.command(restart.sessionID, { action: "abort", pauseID: persisted.id })
-  await test.client.session.wait({ sessionID: restart.sessionID })
+  await test.client.experimental.session.wait({ sessionID: restart.sessionID })
   checks.push("request-to-report matching survives actual service restart")
 
   await test.client.session.switchModel({ sessionID: restart.sessionID, model: { providerID: "fixture", id: "fixture" } })
@@ -218,7 +218,7 @@ try {
   assert.ok(!invalidated || invalidated.phase === "invalid")
   await assert.rejects(endpoint.host.auto!.command(endpoint.sessionID, { action: "resume", pauseID: oldEndpointPause.id }))
   if (invalidated) await endpoint.host.auto!.command(endpoint.sessionID, { action: "abort", pauseID: invalidated.id })
-  await test.client.session.wait({ sessionID: endpoint.sessionID })
+  await test.client.experimental.session.wait({ sessionID: endpoint.sessionID })
   assert.equal(test.requests.length, endpointCalls)
   test.usage(() => undefined)
   await send(endpoint.sessionID, "New endpoint; no compatible report yet")
@@ -245,7 +245,7 @@ try {
     assert.ok(!invalidated || invalidated.phase === "invalid")
     await assert.rejects(controller.host.auto!.command(controller.sessionID, { action: "resume", pauseID: pause.id }))
     if (invalidated) await controller.host.auto!.command(controller.sessionID, { action: "abort", pauseID: invalidated.id })
-    await test.client.session.wait({ sessionID: controller.sessionID })
+    await test.client.experimental.session.wait({ sessionID: controller.sessionID })
     assert.equal(test.requests.length, calls)
     test.usage(() => ({ input: 1000, output: 20 }))
     await send(controller.sessionID, "First request under new compatibility")
@@ -333,7 +333,7 @@ try {
     await verifySummaryJob(call.scope.sessionID)
     assert.match(JSON.stringify(call.wire.messages), /AUTOMATIC_CAPACITY/)
   } finally { autoBarrier.release() }
-  await test.client.session.wait({ sessionID: automatic.sessionID }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: automatic.sessionID }, { signal: AbortSignal.timeout(45000) })
   assert.equal((await test.client.session.get({ sessionID: automatic.sessionID })).outcome, "failed")
   const autoCalls = test.calls.slice(autoStart)
   assert.equal(autoCalls.length, 1, "Neither the over-capacity automatic helper follow-up nor the held main request may reach the provider")
@@ -364,7 +364,7 @@ try {
     const file = { uri: `data:audio/wav;base64,${data}`, name: "clip.wav", source: { type: "inline" as const } }
     const files = [0, 10].map(start => ({ ...file, mention: { start, end: start + 9, text: "@clip.wav" } }))
     await test.client.session.prompt({ sessionID, text: "@clip.wav @clip.wav", files })
-    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
+    await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(45000) })
     const original = await test.client.session.context({ sessionID })
     const stored = original.find(message => message.type === "user")!
     assert.equal(stored.files?.length, 2)

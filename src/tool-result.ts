@@ -1,10 +1,12 @@
-import type { ToolResultPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
+import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 import { pruneText, type PruneRule } from "./text.ts"
 import { TOOL_OUTPUT_PRUNED } from "./pruning.ts"
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>
+// The hook exposes providerMetadata even when AI constructors emit native.
+type ToolResultPart = Extract<SessionRequestMessage["content"][number], { type: "tool-result" }>
 
 export function pruneResult(part: ToolResultPart, mode: "large" | "all", rule: PruneRule | undefined, tool: Tool): ToolResultPart {
   if (mode === "all") {

@@ -28,7 +28,7 @@ export async function preparePartitionUpgrade(test: Awaited<ReturnType<typeof fi
   const messages: SessionMessageInfo[] = [native.find(m => m.type === "user")!, ...batches, native.at(-1)!]
   for (const message of messages) message.id = `msg_partition_${message.id}`
   await test.client.session.remove({ sessionID: info.id })
-  const { id: sessionID } = await test.client.session.import({ location, info, messages })
+  const { id: sessionID } = await test.client.experimental.session.import({ location, info, messages })
   const nativeHistory = () => test.client.session.context({ sessionID })
   const ledger = async () => (await test.client.session.get({ sessionID })).metadata?.[KEY]
   const raw = await nativeHistory()

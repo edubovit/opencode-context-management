@@ -114,6 +114,8 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
     const usage = data?.usage
     const held = pause()
     const reading = held ? held.accounting : data?.runtime?.budget
+    const target = data?.runtime?.model
+    const limits = held ?? data?.runtime?.limits
     return [
       globalStats(), "",
       ...(selectionStats() ? [selectionStats(), ""] : []),
@@ -129,6 +131,8 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
       ...selection().ranges.map((range, index) => `R${index + 1}: ${rangeLabel(blocks().slice(range.start, range.end + 1).flatMap(block => block.sourceIDs), sourceTurns())}`),
       "Runtime inventory may be stale/incomplete; missing is not zero. Session overhead is not assigned to selected ranges.",
       usage ? `Last reported usage: ${usage.total.toLocaleString()} tokens · ${usage.providerID}/${usage.modelID}` : "Last reported usage: unavailable",
+      ...(target ? [`Captured model: ${target.providerID}/${target.modelID} · ${target.variant ?? data?.runtime?.variant ?? "default"}`] : []),
+      ...(limits ? [`Guard capacity: ${limits.inputLimit.toLocaleString()}${limits.derived ? " (derived)" : ""} · threshold ${limits.threshold.toLocaleString()}`] : []),
       ...(reading ? [`${budget().label}: ≈${reading.tokens.toLocaleString()}`,
         `Source: ${reading.source}`, `Guard local: ≈${reading.local.toLocaleString()}`,
         ...(budget().note ? [budget().note] : []),

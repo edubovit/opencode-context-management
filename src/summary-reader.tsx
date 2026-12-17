@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { inputBlocked, type InspectorUI } from "./ui.ts"
+import { inputBlocked, ownsInspectorInput, type InspectorUI } from "./ui.ts"
 import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
 import { createSignal, onCleanup, Show } from "solid-js"
 import { useKeyboard } from "@opentui/solid"
@@ -9,7 +9,7 @@ import { tokenCount } from "./tokens.ts"
 import { Hotkeys, type HotkeyLine } from "./tui-help.tsx"
 
 export function SummaryReader(props: {
-  api: InspectorUI; editor: SummaryEditor; choice: () => ModelChoice | undefined
+  api: InspectorUI; sessionID: string; editor: SummaryEditor; choice: () => ModelChoice | undefined
   modalOpen: () => boolean; pick: (kind: "model" | "effort") => void; close: () => Promise<void>
   readOnly?: boolean
 }) {
@@ -28,7 +28,24 @@ export function SummaryReader(props: {
   }
   let scroll: ScrollBoxRenderable | undefined
   let textarea: TextareaRenderable | undefined
-  let request: TextareaRenderable | undefined
+  const requestEnabled = () => !props.readOnly && !busy() && !props.modalOpen() && ownsInspectorInput(props.api, props.sessionID)
+  function RequestInput() {
+    let field: TextareaRenderable | undefined
+    const pick = (kind: "model" | "effort"): void | false => {
+      if (!field || field.isDestroyed || !field.focused || !requestEnabled()) return false
+      props.pick(kind)
+    }
+    // The host dispatches global Ctrl+O before useKeyboard. Scope precedence to this textarea's lifetime and focus.
+    props.api.keymap.layer(() => ({
+      mode: "context-manager", priority: 1, target: () => field,
+      commands: [
+        { bind: "ctrl+o", run: () => pick("model") },
+        { bind: "ctrl+t", run: () => pick("effort") },
+      ],
+    }))
+    return <textarea id="cm-summary-request" height={4} flexShrink={0} initialValue={instruction()} ref={value => { field = value }}
+      onContentChange={() => { if (field) setInstruction(field.plainText) }} focused={requestEnabled()} />
+  }
   onCleanup(() => { void props.editor.dispose().catch((error) => props.api.ui.toast.show({ message: String(error), variant: "warning" })) })
   const run = async (task: () => Promise<void>) => {
     if (busy()) return
@@ -45,6 +62,7 @@ export function SummaryReader(props: {
   }
   useKeyboard((key) => {
     if (key.defaultPrevented || inputBlocked(props.api) || props.modalOpen()) return
+    if (mode() === "request" && !ownsInspectorInput(props.api, props.sessionID)) return
     if (help()) { if (key.name === "escape" || key.name === "?") { key.preventDefault(); setHelp(false) }; return }
     if (key.name === "escape") {
       key.preventDefault()
@@ -76,8 +94,6 @@ export function SummaryReader(props: {
           setNotice("Proposed edit — not applied. Read it, request another change, or press Ctrl+S to apply.")
         })
       }
-      if (key.ctrl && key.name === "o") { key.preventDefault(); props.pick("model") }
-      if (key.ctrl && key.name === "t") { key.preventDefault(); props.pick("effort") }
       return
     }
     if (["up", "down", "left", "right", "pageup", "pagedown", "home", "end"].includes(key.name)) {
@@ -125,7 +141,7 @@ export function SummaryReader(props: {
     </Show>
     <Show when={!help() && mode() === "request"}>
       <text height={1} fg={props.api.theme.text.formfield.base}>Requested summary changes:</text>
-      <textarea id="cm-summary-request" height={4} flexShrink={0} initialValue={instruction()} ref={(value) => { request = value }} onContentChange={() => { if (request) setInstruction(request.plainText) }} focused={!busy() && !props.modalOpen()} />
+      <RequestInput />
     </Show>
     <box id="cm-summary-footer-rule" width="100%" height={1} flexShrink={0} border={["top"]} borderStyle="single" borderColor={props.api.theme.border.base} />
     <Hotkeys api={props.api} lines={hints()} />

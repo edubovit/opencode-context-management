@@ -55,7 +55,7 @@ try {
   const target = { sessionID: session.id }
   const info = () => test.client.session.get(target)
   const native = () => test.client.session.context(target)
-  const wait = () => test.client.session.wait(target, { signal: AbortSignal.timeout(45000) })
+  const wait = () => test.client.experimental.session.wait(target, { signal: AbortSignal.timeout(45000) })
   const calls = () => test.calls.filter(call => call.scope.sessionID === session.id)
   const remote = remoteHost(test.client, session.id)
   const loaded = await remote.load()

@@ -29,7 +29,7 @@ async function prepareForkUpgrade() {
   const prompt = async (id: string, text: string) => {
     const start = test.calls.length
     await test.client.session.prompt({ sessionID: id, text })
-    await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(45000) })
+    await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(45000) })
     assert.equal((await test.client.session.get({ sessionID: id })).outcome, "succeeded")
     const calls = test.calls.slice(start).filter(call => call.scope.sessionID === id)
     assert.ok(calls.length)
@@ -115,10 +115,11 @@ try {
   messages.splice(messages.indexOf(assistant), 0,
     { ...assistant, id: "msg_failed_reasoning", error: { type: "aborted", message: "Synthetic failure" }, content: [{ type: "reasoning", text: "FAILED_REASONING_MUST_STAY_OMITTED", time: { created: 2, completed: 3 } }] },
     { ...assistant, id: "msg_interrupted_reasoning", finish: undefined, content: [{ type: "reasoning", text: "INTERRUPTED_REASONING_MUST_STAY_OMITTED", time: { created: 2 } }] },
-    { ...assistant, id: "msg_finished_reasoning", content: [{ type: "reasoning", text: "FINISHED_WITH_OPEN_PART_CLOCK", time: { created: 2 } }] },
+    { ...assistant, id: "msg_finished_reasoning", content: [{ type: "reasoning", text: "FINISHED_WITH_OPEN_PART_CLOCK", time: { created: 2 } }, { type: "text", text: "Finished reply" }] },
+    { ...assistant, id: "msg_only_reasoning", content: [{ type: "reasoning", text: "FINISHED_REASONING_ONLY", time: { created: 2, completed: 3 } }] },
     { ...assistant, id: "msg_failed_text", error: { type: "unknown", message: "Synthetic failed stream" }, content: [{ type: "text", text: "CUT_TEXT_MUST_STAY_OMITTED" }, { ...tool, id: "call_unrun_omitted", state: { status: "error", input: {}, error: { type: "tool.cancelled", message: "Cancelled before running" } } }] })
   await test.client.session.remove({ sessionID: source.id })
-  const session = await test.client.session.import({ info: source, messages: JSON.parse(JSON.stringify(messages)), location: { directory: test.project } })
+  const session = await test.client.experimental.session.import({ info: source, messages: JSON.parse(JSON.stringify(messages)), location: { directory: test.project } })
   const before = await test.client.session.context({ sessionID: session.id })
   const raw = normalize.transcriptView(session, before)
   let policy = original.emptyPolicy(session.id)
@@ -134,13 +135,13 @@ try {
   checks.push(`saved reductions with signed synthetic native data created on ${test.hostVersion}`)
   const continued = await test.client.session.create({ location: { directory: test.project }, model: source.model })
   await test.client.session.prompt({ sessionID: continued.id, text: "EXERCISE_TOOL before background continuation" })
-  await test.client.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
   const continuedNative = await test.client.session.context({ sessionID: continued.id })
   const continuedRaw = normalize.transcriptView(continued, continuedNative)
   const continuedPolicy = rememberPolicy(continuedRaw, original.append(original.emptyPolicy(continued.id), original.operation("tool-prune-all", original.turns(original.activeMessages(continuedRaw)))))
   await test.client.session.update({ sessionID: continued.id, metadata: JSON.parse(JSON.stringify({ [KEY]: continuedPolicy })) })
   await test.client.session.synthetic({ sessionID: continued.id, text: "BACKGROUND_RESULT_BEFORE_UPGRADE" })
-  await test.client.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
   const previousOutcome = (await test.client.session.get({ sessionID: continued.id })).outcome
   const verifyFork = await prepareForkUpgrade()
   const verifyPartition = await preparePartitionUpgrade(test, baseline)
@@ -159,13 +160,13 @@ try {
   assert.deepEqual((await continuedController.load()).policy, { ...continuedPolicy, version: POLICY_VERSION })
   assert.deepEqual((await test.client.session.get({ sessionID: continued.id })).metadata?.[KEY], continuedPolicy, "Reading an older ledger must not rewrite its saved operations or envelope")
   await test.client.session.synthetic({ sessionID: continued.id, text: "CONTINUE_AFTER_UPGRADE" })
-  await test.client.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
   assert.equal((await test.client.session.get({ sessionID: continued.id })).outcome, "succeeded")
   assert.match(JSON.stringify(test.requests.at(-1)), /BACKGROUND_RESULT_BEFORE_UPGRADE/)
   assert.match(JSON.stringify(test.requests.at(-1)), /Tool output pruned/)
   await continuedController.restoreRanges([continuedPolicy.operations[0].sourceIDs])
   await test.client.session.synthetic({ sessionID: continued.id, text: "VERIFY_RESTORED_PREFIX" })
-  await test.client.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: continued.id }, { signal: AbortSignal.timeout(45000) })
   assert.equal((await test.client.session.get({ sessionID: continued.id })).outcome, "succeeded")
   assert.match(JSON.stringify(test.requests.at(-1)), /HEAD_FIXTURE/)
   assert.match(JSON.stringify(test.requests.at(-1)), /BACKGROUND_RESULT_BEFORE_UPGRADE/)
@@ -182,6 +183,8 @@ try {
   assert.deepEqual((await test.client.session.get({ sessionID: session.id })).metadata?.[KEY], policy)
   assert.equal(historyHash(normalize.transcriptView(session, before)), historyHash(loaded.raw))
   const forked = await test.client.session.fork({ sessionID: session.id })
+  assert.equal(readPolicy(await test.client.session.get({ sessionID: forked.id })).sessionID, forked.id,
+    "The fork hook must verify the hydrated media before any inspector read")
   const forkRemote = remoteHost(test.client, forked.id)
   const forkInitial = await forkRemote.load()
   const forkController = new Controller(forkRemote.host, forked.id, settings(forkInitial.settings), forkRemote.artifacts)
@@ -197,20 +200,20 @@ try {
   assert.ok(mediaHash, "Forked tool media must be backed by an actual media: blob reference")
   assert.equal(Buffer.from(await test.client.experimental.media.get({ hash: mediaHash })).toString("base64"), firstUser.files[0].data)
   await test.client.session.prompt({ sessionID: forked.id, text: "Verify blob-backed fork media after expansion" })
-  await test.client.session.wait({ sessionID: forked.id }, { signal: AbortSignal.timeout(45000) })
+  await test.client.experimental.session.wait({ sessionID: forked.id }, { signal: AbortSignal.timeout(45000) })
   assert.equal((await test.client.session.get({ sessionID: forked.id })).outcome, "succeeded")
   const forkWire = JSON.stringify(test.requests.at(-1)!.messages)
   assert.equal(forkWire.split(syntheticImage.uri).length - 1, 2, "Both hydrated user and tool media must reach the fork's provider")
   assert.doesNotMatch(forkWire, /(?:FAILED|INTERRUPTED)_REASONING_MUST_STAY_OMITTED/)
   assert.doesNotMatch(forkWire, /CUT_TEXT_MUST_STAY_OMITTED|call_unrun_omitted/)
-  assert.doesNotMatch(forkWire, /FINISHED_WITH_OPEN_PART_CLOCK/, "Summary expansion keeps the saved reasoning prune in effect")
+  assert.doesNotMatch(forkWire, /FINISHED_WITH_OPEN_PART_CLOCK|FINISHED_REASONING_ONLY/, "Summary expansion keeps the saved reasoning prune in effect")
   assert.deepEqual((await controller.load()).policy, { ...policy, version: POLICY_VERSION })
   assert.deepEqual((await test.client.session.get({ sessionID: session.id })).metadata?.[KEY], policy)
   await forkController.dispose()
   await forkRemote.close()
   const send = async (text: string) => {
     await test.client.session.prompt({ sessionID: session.id, text })
-    await test.client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(45000) })
+    await test.client.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(45000) })
     assert.equal((await test.client.session.get({ sessionID: session.id })).outcome, "succeeded")
     const wire = JSON.stringify(test.requests.at(-1))
     assert.doesNotMatch(wire, /(?:FAILED|INTERRUPTED)_REASONING_MUST_STAY_OMITTED/)
@@ -229,12 +232,22 @@ try {
   const restored = await send("First request after pruning restoration")
   assert.ok(restored.includes("REASON_0") && restored.includes("HEAD_0") && restored.includes("data:image/png;base64,"))
   assert.equal(restored.match(/FINISHED_WITH_OPEN_PART_CLOCK/g)?.length, 1, "Restoring pruning returns exactly the finished reasoning now replayed by the host")
+  // OpenAI Chat 2.6 skips reasoning-only messages *after* the canonical hook.
+  assert.equal(restored.match(/FINISHED_REASONING_ONLY/g)?.length ?? 0, /^2\.[45]\./.test(test.hostVersion) ? 1 : 0)
+  assert.match(JSON.stringify((await controller.load()).blocks[0].messages), /FINISHED_REASONING_ONLY/)
   const current = await test.client.session.context({ sessionID: session.id })
   assert.equal(historyHash(normalize.transcriptView(session, before)), historyHash((await controller.load()).raw.slice(0, before.length)))
   const snapshot = hash(current)
   await remote.close()
   await test.restart()
   assert.equal(hash(await test.client.session.context({ sessionID: session.id })), snapshot)
+  const cold = remoteHost(test.client, forked.id)
+  const restoredFork = await cold.load()
+  assert.equal(restoredFork.messages[0].parts.find(part => part.type === "file")?.url, syntheticImage.uri,
+    "A cold RPC read must hydrate the fork without a prior context hook")
+  assert.ok(restoredFork.messages.some(message => message.parts.some(part => part.type === "tool" &&
+    part.state.status === "completed" && part.state.attachments?.some(file => file.url === syntheticImage.uri))))
+  await cold.close()
   checks.push(`unchanged ledger fingerprints, omitted failed reasoning, blob-backed fork media, same-model continuation, layered restoration and restart on ${test.hostVersion}`)
   passed = true
 } finally {

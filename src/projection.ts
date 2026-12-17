@@ -3,7 +3,8 @@ import type { SessionMessageInfo } from "@opencode/client"
 import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 import { hash, activeMessages, project, replacement, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { pruneResult } from "./tool-result.ts"
-import { omittedContent, retainsReasoning } from "./normalize.ts"
+import { omittedContent, retainsReasoning, type ReplayTarget } from "./normalize.ts"
+import { isTaskInput } from "./history.ts"
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 type Tool = Extract<Assistant["content"][number], { type: "tool" }>
@@ -14,14 +15,14 @@ function hasProviderState(value: object) {
   return ("native" in value && !!value.native) || ("providerMetadata" in value && !!value.providerMetadata)
 }
 
-export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: Assistant["model"]): SessionRequestMessage[] {
+export function projectRequest(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: ReplayTarget): SessionRequestMessage[] {
   if (!policy.operations.length) return [...incoming]
   return projectContext(native, raw, incoming, policy, target).messages
 }
 
 // The request guard needs both the normalized fingerprint and canonical messages.
 // Validate and replay the ledger once against this hook's own pre-images.
-export function projectContext(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: Assistant["model"]) {
+export function projectContext(native: readonly SessionMessageInfo[], raw: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: ReplayTarget) {
   const active = activeMessages(raw)
   if (policy.operations.every(op => op.mode === "partition"))
     return { blocks: project(active, policy), messages: [...incoming] }
@@ -76,7 +77,7 @@ export function projectContext(native: readonly SessionMessageInfo[], raw: Envel
   return { blocks, messages }
 }
 
-function indexRequest(native: readonly SessionMessageInfo[], active: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: Assistant["model"]) {
+function indexRequest(native: readonly SessionMessageInfo[], active: Envelope[], incoming: readonly SessionRequestMessage[], policy: Policy, target?: ReplayTarget) {
   const selectable = new Set(active.map((message) => message.info.id))
   const edited = new Set(policy.operations.filter(op => op.mode !== "partition").flatMap((op) => op.sourceIDs))
   const originals = new Map(native.map((message) => [message.id, message]))
@@ -98,7 +99,7 @@ function indexRequest(native: readonly SessionMessageInfo[], active: Envelope[],
     let owner = message.id && selectable.has(message.id) ? message.id : undefined
     if (owner && edited.has(owner)) {
       const source = originals.get(owner)!
-      if ((source.type === "assistant" && message.role !== "assistant") || (source.type === "user" && message.role !== "user"))
+      if (message.role === "system" || (source.type === "assistant" && message.role !== "assistant") || (isTaskInput(source) && message.role !== "user"))
         throw new Error("Request role does not match transcript message")
     }
     for (const part of message.content) if (part.type === "tool-call") {
@@ -128,6 +129,10 @@ function indexRequest(native: readonly SessionMessageInfo[], active: Envelope[],
         continue
       }
       if (tools.get(owner)?.calls.get(part.id)?.name !== part.name) throw new Error("Tool result identity does not match its call")
+      if (part.running) {
+        if (edited.has(owner)) throw new Error("A provisional tool result cannot be edited before its final result")
+        continue
+      }
       const key = `${owner}:${part.id}`
       if (seenResults.has(key)) throw new Error("Duplicate selected tool result in model context")
       seenResults.add(key)

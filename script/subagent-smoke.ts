@@ -69,7 +69,7 @@ const controller = async (id: string) => {
 }
 const send = async (id: string, prompt: string) => {
   await test.client.session.prompt({ sessionID: id, text: prompt })
-  await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })
 }
 const make = async () => {
   const session = await test.client.session.create({ location: { directory: test.project }, title: "Subagent smoke", model: { providerID: "fixture", id: "fixture" }, metadata: { unrelated: "parent-value" } })
@@ -92,7 +92,7 @@ const sawReport = (owner: string, worker: string) => test.calls.some(call => {
   return call.scope.sessionID === owner && typeof content === "string" && content.startsWith(`<background-result kind="subagent" sessionID="${worker}" state="completed"`) && content.endsWith("</background-result>")
 })
 const verifyLeaf = async (id: string, start: number) => {
-  await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(60000) })
   const info = await test.client.session.get({ sessionID: id })
   const cm = await controller(id)
   const loaded = await cm.load()
@@ -152,9 +152,9 @@ try {
       launch.hold!.resolve()
     }
     if (nested) await test.until(() => sawReport(child.id, leaf.id), "branch receives leaf completion")
-    await test.client.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(60000) })
+    await test.client.experimental.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(60000) })
     await test.until(() => sawReport(parent, child.id), "parent receives child completion")
-    await test.client.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
+    await test.client.experimental.session.wait({ sessionID: parent }, { signal: AbortSignal.timeout(60000) })
     assert.equal((await test.client.session.get({ sessionID: child.id })).outcome, "succeeded")
     assert.equal((await test.client.session.get({ sessionID: parent })).outcome, "succeeded")
     assert.deepEqual((await cm.load()).policy, policy)
@@ -172,7 +172,7 @@ try {
   await test.client.session.prompt({ sessionID: queued, text: "STEER_LAST_RESORT", delivery: "steer" })
   await test.client.session.prompt({ sessionID: queued, text: "QUEUE_LAST_RESORT", delivery: "queue" })
   barrier.release()
-  await test.client.session.wait({ sessionID: queued }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: queued }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: queued })).outcome, "succeeded")
   const queuedHistory = await test.client.session.context({ sessionID: queued })
   for (const value of [text, "STEER_LAST_RESORT", "QUEUE_LAST_RESORT"]) assert.equal(queuedHistory.filter((message) => message.type === "user" && message.text === value).length, 1)
@@ -190,7 +190,7 @@ try {
     await test.until(() => createdHelpers.has(id), "failure injection targets marked standalone helper")
     failedHelpers.add(id)
   } finally { failBarrier.release() }
-  await test.client.session.wait({ sessionID: failed }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: failed }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: failed })).outcome, "failed")
   assert.equal((await (await controller(failed)).load()).policy.operations.length, 0)
   assert.equal((await (await controller(failed)).load()).auto?.pause, undefined)
@@ -211,14 +211,14 @@ try {
   await test.until(() => launches.get(stopped)?.held, "ancestor running independently")
   await test.client.session.interrupt({ sessionID: stopped, resume: false })
   stopHold.resolve()
-  await test.client.session.wait({ sessionID: stopped }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: stopped }, { signal: AbortSignal.timeout(60000) })
   const stoppedCM = await controller(leaf.id)
   assert.equal((await stoppedCM.load()).auto?.pause?.phase, "auto", "independent leaf remains held after ancestor interrupt")
   const stoppedJob = test.calls.slice(stopStart).find(call => helper(call.wire.messages))!.scope.sessionID
   await test.client.session.interrupt({ sessionID: leaf.id, resume: false })
   await test.until(() => deleted.has(stoppedJob), "stopping active leaf retires its helper before provider release")
   held.release()
-  await test.client.session.wait({ sessionID: leaf.id }, { signal: AbortSignal.timeout(60000) })
+  await test.client.experimental.session.wait({ sessionID: leaf.id }, { signal: AbortSignal.timeout(60000) })
   assert.equal((await test.client.session.get({ sessionID: leaf.id })).outcome, "interrupted")
   assert.equal((await stoppedCM.load()).policy.operations.length, 0)
   assert.equal((await stoppedCM.load()).auto?.pause, undefined)

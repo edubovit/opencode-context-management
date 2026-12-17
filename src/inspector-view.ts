@@ -23,6 +23,9 @@ export function budgetView(loaded: Pick<Loaded, "session" | "models" | "runtime"
   if (pause) return { label, tokens, threshold: pause.threshold, source }
   if (!reading) return { label, tokens, source }
   const captured = loaded?.runtime
+  // A routed request can have a smaller window than the selector. Old
+  // captures lack limits and can only be compared to an unchanged selection.
+  if (captured?.limits) return { label, tokens, source, threshold: captured.limits.threshold }
   const current = loaded?.session.model
   if (!captured?.model || !current || captured.model.providerID !== current.providerID || captured.model.modelID !== current.id ||
       (captured.variant ?? "default") !== (current.variant ?? "default"))

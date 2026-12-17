@@ -33,11 +33,14 @@ export function unavailableLimits(choice: ModelChoice) {
 }
 
 export function inputBudget(model: Pick<Model, "limit">, headroom: number) {
-  const derived = !(model.limit.input && model.limit.input > 0)
-  const configured = derived ? model.limit.context - model.limit.output : model.limit.input!
-  if (!Number.isFinite(configured) || configured <= 0 || (derived && (!model.limit.context || !model.limit.output)))
+  const { context, input, output } = model.limit
+  const derived = input === undefined || input === 0
+  // Claude Agent reports a known window but zero (unknown) output. Keep
+  // OpenCode's summary reserve even on helpers, which have no extra headroom.
+  const configured = derived ? context - (output === 0 ? 16_000 : output) : input
+  if (!Number.isFinite(configured) || configured <= 0 || (derived && output < 0))
     throw new Error("Autocompaction needs a valid model input limit, or context and output limits. Configure the model limits before starting this run.")
-  const inputLimit = Number.isFinite(model.limit.context) && model.limit.context > 0 ? Math.min(configured, model.limit.context) : configured
+  const inputLimit = Number.isFinite(context) && context > 0 ? Math.min(configured, context) : configured
   const threshold = inputLimit - headroom
   if (threshold <= 0) throw new Error(`Autocompaction headroom ${headroom} must be smaller than the model input budget ${inputLimit}`)
   return { inputLimit, threshold, derived }

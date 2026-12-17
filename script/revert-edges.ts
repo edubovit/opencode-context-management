@@ -29,7 +29,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   }
   const send = async (sessionID: string, text: string) => {
     await test.client.session.prompt({ sessionID, text })
-    await test.client.session.wait({ sessionID }, { signal: AbortSignal.timeout(60000) })
+    await test.client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(60000) })
     assert.equal((await info(sessionID)).outcome, "succeeded")
   }
   const summarize = async (controller: Controller, length: number) => {
@@ -37,7 +37,14 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
     const draft = await controller.summarize("brief", loaded.blocks.slice(0, length).flatMap((block) => block.sourceIDs))
     await applySummary(controller, draft)
   }
-  const git = (...args: string[]) => { const result = spawnSync("git", args, { cwd: test.project, encoding: "utf8" }); assert.equal(result.status, 0, result.stderr) }
+  // OpenCode initializes a separate snapshot repository whose template paths can exceed MAX_PATH.
+  if (process.platform === "win32") Object.assign(test.env, {
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.longpaths", GIT_CONFIG_VALUE_0: "true",
+  })
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: test.project, env: test.env, encoding: "utf8" })
+    assert.equal(result.status, 0, result.stderr)
+  }
   git("init")
   await writeFile(path.join(test.project, "revert-state.txt"), "initial")
   git("add", "revert-state.txt")
@@ -69,13 +76,13 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   assert.equal((await files.load()).blocks.length, 1)
   assert.equal(hash((await info(files.sessionID)).metadata?.[KEY]), policy)
   await test.client.session.revert.clear({ sessionID: files.sessionID })
-  await test.client.session.wait({ sessionID: files.sessionID })
+  await test.client.experimental.session.wait({ sessionID: files.sessionID })
   assert.equal(await readFile(filepath, "utf8"), "after-3")
   assert.equal((await files.load()).blocks[0].kind, "brief")
   await test.client.session.revert.stage({ sessionID: files.sessionID, messageID: user2.id, files: false })
   assert.equal(await readFile(filepath, "utf8"), "after-3")
   await test.client.session.revert.clear({ sessionID: files.sessionID })
-  await test.client.session.wait({ sessionID: files.sessionID })
+  await test.client.experimental.session.wait({ sessionID: files.sessionID })
   await test.client.session.revert.stage({ sessionID: files.sessionID, messageID: user2.id })
   const calls = requests(files.sessionID).length
   await send(files.sessionID, "EDITED_SECOND_FILE_TASK")
@@ -96,7 +103,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
     if (at === 2) await assert.rejects(explicit.prepareRestore([view.blocks[0].sourceIDs]), /Undo is pending.*\/redo/)
   }
   await test.client.session.revert.clear({ sessionID: explicit.sessionID })
-  await test.client.session.wait({ sessionID: explicit.sessionID })
+  await test.client.experimental.session.wait({ sessionID: explicit.sessionID })
   await test.client.session.revert.stage({ sessionID: explicit.sessionID, messageID: users[1].id, files: false })
   await test.client.session.revert.commit({ sessionID: explicit.sessionID })
   await explicit.load()
@@ -133,13 +140,13 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   const helperCalls = requests(proposal.jobID)
   assert.equal(helperCalls.length, 1)
   assert.ok(JSON.stringify(helperCalls[0].wire.messages).includes("<selected_range_"))
-  await test.client.session.wait({ sessionID: draft.sessionID })
+  await test.client.experimental.session.wait({ sessionID: draft.sessionID })
   assert.deepEqual(await native(draft.sessionID), ownerHistory)
   assert.equal(requests(draft.sessionID).length, ownerRequests)
   await test.client.session.revert.stage({ sessionID: draft.sessionID, messageID: (await native(draft.sessionID)).filter((message) => message.type === "user")[1].id, files: false })
   await assert.rejects(applySummary(draft, proposal), /Undo is pending.*\/redo/)
   await test.client.session.revert.clear({ sessionID: draft.sessionID })
-  await test.client.session.wait({ sessionID: draft.sessionID })
+  await test.client.experimental.session.wait({ sessionID: draft.sessionID })
   await assert.rejects(applySummary(draft, proposal), /changed/i)
   await draft.discard()
   await assert.rejects(info(proposal.jobID), isSessionNotFoundError)
@@ -155,7 +162,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
     await test.until(() => requests(busy.sessionID).length === 2, "busy provider arrival")
     await assert.rejects(test.client.session.revert.stage({ sessionID: busy.sessionID, messageID: older.id, files: false }), /busy|running|active/i)
   } finally { release() }
-  await test.client.session.wait({ sessionID: busy.sessionID })
+  await test.client.experimental.session.wait({ sessionID: busy.sessionID })
   assert.equal((await info(busy.sessionID)).revert, undefined)
   observations.push({ label: "busy-session", stageRejected: true })
 
@@ -168,7 +175,7 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   await test.client.session.revert.stage({ sessionID: checkpoint.sessionID, messageID: first.id, files: false })
   assert.deepEqual((await checkpoint.load()).blocks, [])
   await test.client.session.revert.clear({ sessionID: checkpoint.sessionID })
-  await test.client.session.wait({ sessionID: checkpoint.sessionID })
+  await test.client.experimental.session.wait({ sessionID: checkpoint.sessionID })
   assert.ok((await checkpoint.load()).policy.operations.some((op) => op.checkpoint))
   await test.client.session.revert.stage({ sessionID: checkpoint.sessionID, messageID: first.id, files: false })
   await send(checkpoint.sessionID, "CHECKPOINT_REPLACEMENT")

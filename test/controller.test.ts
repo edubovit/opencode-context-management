@@ -201,6 +201,11 @@ test("manual input limits belong to the provider; automatic jobs retain their in
   t.after(() => worker.dispose())
   await assert.rejects(worker.summarize("brief", ids), /may not fit/)
   assert.equal(data.jobs, 1)
+  data.model.limit = { context: 200000, output: 199950 }
+  await assert.rejects(worker.summarize("brief", ids), /input limit 50\b/)
+  data.model.limit = { context: 50, input: 200000, output: 10 }
+  await assert.rejects(worker.summarize("brief", ids), /input limit 50\b/)
+  assert.equal(data.jobs, 1)
   data.model.limit = { context: 200000, input: 200000, output: 100000 }
   const create = host.createJob
   host.createJob = async (...args) => { assert.equal(args[2], "auto"); return create(...args) }

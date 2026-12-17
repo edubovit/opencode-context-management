@@ -19,13 +19,13 @@ npm ci --ignore-scripts
 npm run check
 ```
 
-OpenCode **>=2.4.3 <3** and OpenTUI **>=0.9.9 <0.10** are supported. Development targets OpenCode **2.5.1**, OpenTUI **0.9.13** and Effect **4.1.0**. Exercise the minimum host separately. Use a current patch of Node 22 or newer: some transitive tools require at least 22.19 on that line. OpenTUI's Node backend has a higher engine floor. Renderer tests use the platform Bun executable from the lockfile instead, with the Solid preload and browser conditions.
+OpenCode **>=2.4.3 <3** and OpenTUI **>=0.9.9 <0.10** are supported. Development targets OpenCode **2.6.0**, OpenTUI **0.9.18** and Effect **4.1.0**. Exercise the minimum host separately. Use a current patch of Node 22 or newer: some transitive tools require at least 22.19 on that line. OpenTUI's Node backend has a higher engine floor. Renderer tests use the platform Bun executable from the lockfile instead, with the Solid preload and browser conditions.
 
 ### Dependency and release checks
 
 - [package.json](../../package.json) declares entrypoints and peer ranges; npm generates [package-lock.json](../../package-lock.json). There is no vendored host or generated plugin source. Upgrade the public OpenCode packages together, matching the runtime the host supplies. Avoid forced peer resolution.
 - The `gpt-tokenizer-legacy` and `gpt-tokenizer-410` aliases are exact saved-data codecs. Verify both encodings and every supported release on Unicode edges, mixed old/new cuts and canonical restoration. Counts and cuts key on library **and** encoding. A tokenizer change invalidates request accounting.
-- The scoped `glob` and `minimatch` overrides supply patched matchers outside `@opencode/util`'s pins. Before changing them, verify physical resolution from that package, ordinary matching and ignores, workspace discovery and offline packaging/extraction. `pacote` and `node-gyp` still depend on the tar 7 stream API. Forcing tar 8 breaks existing consumers. A plugin override does not update an embedded host.
+- The scoped `glob` and `minimatch` overrides supply patched matchers outside `@opencode/util`'s pins. Before changing them, verify physical resolution from that package, ordinary matching and ignores, workspace discovery and offline packaging/extraction. Both audits currently flag `tar@7.5.24` ([advisory](https://github.com/advisories/GHSA-7c32-79xj-j3jp)). `pacote` and `node-gyp` in this tree require the tar 7 stream API. Upgrade the consumers when compatible releases are available; [pacote's migration](https://github.com/npm/pacote/pull/561) changes both packing and extraction. Keep install scripts disabled and use trusted locked inputs. A plugin override does not update an embedded host.
 - Keep the package private. For a version change, align both lockfile root versions, the manifest and `VERSION` in `src/config.ts`. Server and terminal plugin versions must agree. Change persisted format numbers only when the corresponding contracts change.
 - Before publication, install only public files into a clean directory, repeat the checks below and review the full diff, including new files, for paths, secrets and unintended changes. Keep tested source fixed throughout the installed-host run. After an authorized dependency deployment, coordinate the service restart and terminal reconnect when all affected work is idle.
 
@@ -65,6 +65,7 @@ Run one suite with `node --import tsx script/<name>-smoke.ts /absolute/path/to/o
 | `subagent`, `continuation`, `observation` | Child ownership, exact-once delivery after primary idle, active and nested agents, passive refresh and navigation without mutation |
 | `auto-range`, `subturn` | Exact range boundaries, split/merge, tool-only continuation summary and layered restoration, final-subturn protection, last-resort log and toast |
 | `helper-idle`, `helper-model` | Extra helper input, independent fresh prompt, archived model selection and unchanged server default |
+| `session-input` | Automation-only handoffs; on 2.6+, the built-in Persistent reminder hook on a loopback model, capped window, transient files and exact chronological replay |
 | `fork`, `revert`, `takeback` | Independent cutoffs, retained layers, file rollback, composer restoration and immediate edited resend |
 
 `script/host-fixture.ts` owns a foreground server, authenticated loopback client and fake provider. It isolates HOME, configuration, data, cache, state and temporary files. A supplied destination must be new. Wait for plugin activation at the actual location, including after a move. A listening port, an idle session or a successful native fork response is insufficient.
@@ -80,13 +81,13 @@ All paths below are relative to `src/`.
 | Workflow | Start here | Responsibility |
 | --- | --- | --- |
 | Plugin startup | `server.ts`, `config.ts` | Validate settings, register hidden deny-all agents, hooks and events, own shutdown |
-| Session access | `host.ts`, `host-contract.ts`, `host-sessions.ts`, `activity.ts` | Public host adapter, coalesced initialization, idle evidence and final checked writes |
+| Session access | `host.ts`, `host-contract.ts`, `host-runtime.ts`, `host-sessions.ts`, `activity.ts` | Public host adapter, call-scoped history reads, coalesced initialization, idle evidence and final checked writes |
 | Helpers | `host-helpers.ts`, `host-response.ts`, `summary-progress.ts` | Creation, owner and attempt lifetime, full response validation, streamed and saved progress |
 | Inspector transport | `rpc.ts`, `server-rpc.ts`, `control.ts` | Strict inputs, authenticated location-scoped methods and events, writable or passive remote access |
 | History | `normalize.ts`, `model.ts`, `fingerprint.ts`, `history.ts` | Native identity, model visibility, stable hashes and active spans |
 | Ledger replay | `ledger.ts`, `context.ts`, `blocks.ts`, `operations.ts`, `pruning.ts` | Decode, group, apply ordered edits, retain pre-images and expand layers |
 | Fork and undo | `fork.ts`, `revert.ts`, `retention.ts` | Prove history correspondence, rebuild only retained layers and ownership |
-| Request dispatch | `request-hook.ts`, `projection.ts`, `tool-result.ts`, `budget.ts` | Resolve route, edit current canonical messages, forecast and record the outgoing request |
+| Request dispatch | `request-hook.ts`, `request-route.ts`, `projection.ts`, `tool-result.ts`, `budget.ts` | Resolve route and account, edit current canonical messages, forecast and record the outgoing request |
 | Automatic cleanup | `autocompaction.ts`, `auto-state.ts`, `auto-plan.ts`, `auto-protection.ts`, `last-resort.ts` | Own a held hook, plan the next step, authorize edits and release or reject the request |
 | Manual edits | `controller.ts`, `ranges.ts`, `compaction.ts`, `subturn-plan.ts` | Resolve selections, plan legal splits, verify snapshots and apply one checked batch |
 | Summary dialogue | `batch.ts`, `summarize.ts`, `summary-editor.ts` | Frozen inputs, parallel attempts, size review, proposals and application |
@@ -103,6 +104,10 @@ All paths below are relative to `src/`.
 5. The guard counts projected messages and available system/tool context. Cache only within this hook, keyed by the full policy hash; two alternatives can share a revision. The provider may still change framing or filter media. Stored history, effective blocks, hook messages, wire requests and exports are distinct.
 
 Runtime hooks expose `providerMetadata`; AI constructors normalize it to `native`. Use `TextPart.make` to construct text. Guard opaque state under either spelling, preserve proof on large-result edits and remove both spellings when replacing a result entirely. Keep native checkpoints read-only and refuse edits to unsettled shells or tools. At ingestion, `execute.after` also sees nested tool and Code Mode calls. Spill only explicit text belonging to a verified direct running model call.
+
+Read `session.context` in the invoking public Effect hook or RPC context. The Promise adapter alone captures activation services; on 2.6 a disk-backed attachment can become a `[media unavailable: …]` placeholder there. Never accept a placeholder as proof of the original bytes. Reconcile on the next checked inspection or dispatch. Test the fork hook, cold RPC, next provider request and restart independently. A reasoning-only assistant can reach the canonical hook and be omitted later by the OpenAI Chat adapter.
+
+`experimental.step` appends durable synthetic records. Leave verified Persistent clock/deadline records in the chronological instructions. Treat only synthetic `metadata.source === "automation"` as task input, retaining its native ID and kind. Support the exact earlier synthetic representation in saved operation and source hashes. A `generate` call with just one anonymous user prompt and optional standalone system text has no history to project. Require full ownership evidence for history-bearing calls.
 
 ## Persistence
 
@@ -141,6 +146,7 @@ Coalesce initialization and recheck policy, history, location, revert and dispos
 
 - Require `compaction.auto: false`. Claim primary request ownership before the first asynchronous read, including on tool continuations. Drain any already-admitted predecessor artifact writes before reading a successor's baseline.
 - Match reports by request prefix, model, route, agent, variant, tokenizer and settings. Hash configured identity, capabilities, compatibility, effort and tool changes without persisting secrets. Ignore failed, filtered, unknown or incomplete responses. Count input and cache reads/writes once, and output and reasoning once.
+- Use `integration.connection.active` only for connection identity. A sample can miss a concurrent switch; the hook does not expose the resolved credential. Never resolve credentials. A different known stored account can explain an absent empty signed reasoning part; readable content and tool pairs still require exact evidence. Expansion always uses the current hook's entries.
 - Compare against the effective target's input capacity minus headroom. Unknown target limits fail closed. Keep output caps intact. With a matched or reconstructed anchor, forecast `ceil(max(local, input + output + added × multiplier − removed))`. Use at least the configured multiplier or observed input/local ratio. Keep unexplained overhead. Use media allowances for typed attachments, not their base64 text.
 - Protect steered and active inputs, including synthetic input preceding a steer. A summary may end at the preceding closed answer without persisting a partition. Only the final active subturn becomes the protected tail after a valid split. Follow the [range and fallback rules](../../README.md#how-auto-chooses-a-range); only a live AUTO owner may summarize inside the protected span after verifying the exempt tail.
 - Last resort uses prefix-only helpers, at most four rounds and 64 calls, and requires a complete fitting result. Log once via the inherited Effect logger and emit the warning RPC event. Warnings do not navigate or grant authority.

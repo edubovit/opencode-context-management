@@ -11,7 +11,7 @@ if (!executable || !path.isAbsolute(executable) || process.argv.length !== 3)
 // Run them sequentially so slower machines don't race another suite's startup.
 const suites = [
   "host", "usage", "routed-model", "nested-tool", "subagent", "takeback", "fork", "revert",
-  "observation", "shell-summary", "continuation", "auto-range", "subturn", "helper-idle", "helper-model",
+  "observation", "shell-summary", "continuation", "auto-range", "subturn", "helper-idle", "helper-model", "session-input",
 ]
 for (const name of suites) {
   const script = `script/${name}-smoke.ts`

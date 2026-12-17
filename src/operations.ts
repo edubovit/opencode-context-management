@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { blockMessages, ordinaryLeaves, sharedSubturn, summaryRangeStart, summaryStart, terminalToolBatch, type Block } from "./blocks.ts"
+import { blockMessages, isTurnPrompt, ordinaryLeaves, sharedSubturn, summaryRangeStart, summaryStart, terminalToolBatch, type Block } from "./blocks.ts"
 import { KEY, type Settings } from "./config.ts"
 import { hash, historyHash, sameIDs } from "./fingerprint.ts"
 import type { Operation } from "./ledger.ts"
@@ -54,7 +54,7 @@ function restorationTargets(selected: Block[]) {
 
 function requireSplitSource(block: Block) {
   const first = block.messages[0]?.info
-  if (block.kind !== "turn" || (!block.subturn && (first?.role !== "user" || first.kind !== "user")))
+  if (block.kind !== "turn" || (!block.subturn && !isTurnPrompt(first)))
     throw new Error("Select one ordinary original USER turn or subturn to split")
 }
 

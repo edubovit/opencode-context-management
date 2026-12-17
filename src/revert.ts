@@ -1,13 +1,20 @@
 import { activeMessages, hash, historyHash, project, type Envelope, type Policy } from "./context.ts"
 import { retainPolicy } from "./retention.ts"
+import { legacyAutomationSource } from "./history.ts"
 
 const references = (policy: Policy) => [...policy.operations.flatMap((op) => op.sourceIDs), ...policy.turnEnds ?? [], ...policy.subturnOrigins ?? []]
+
+function matches(source: NonNullable<Policy["sources"]>[number], message: Envelope) {
+  if (source.id !== message.info.id || (source.created !== undefined && source.created !== message.info.time.created)) return false
+  const candidate = source.user ? message : legacyAutomationSource(message)
+  return source.user === (candidate.info.role === "user") && source.hash === historyHash([candidate])
+}
 
 export function rememberPolicy(raw: Envelope[], policy: Policy): Policy {
   const active = activeMessages(raw)
   if (policy.sources?.some((source) => source.created === undefined) && policy.sources.some((source, index) => {
     const message = active[index]
-    return !message || source.id !== message.info.id || source.hash !== historyHash([message]) || source.user !== (message.info.role === "user")
+    return !message || !matches(source, message)
   })) throw new Error("Saved source history changed; cannot recover missing timestamps")
   project(active, policy)
   const selected = new Set(references(policy))
@@ -24,9 +31,11 @@ export function revertPolicy(raw: Envelope[], policy: Policy, boundary?: string)
   const retained = boundary === undefined ? active : activeMessages(raw.slice(0, index))
   const present = new Set(retained.map((message) => message.info.id))
   if (references(policy).every((id) => present.has(id))) return policy
-  const signatures = new Map(policy.sources?.map((source) => [source.id, source.hash]))
-  for (const message of retained) if (signatures.has(message.info.id) && signatures.get(message.info.id) !== historyHash([message]))
-    throw new Error("Retained history prefix changed; original data is preserved")
+  const signatures = new Map(policy.sources?.map(source => [source.id, source]))
+  for (const message of retained) {
+    const source = signatures.get(message.info.id)
+    if (source && !matches(source, message)) throw new Error("Retained history prefix changed; original data is preserved")
+  }
   let original = active
   let unavailable: Set<string> | undefined
   if (boundary === undefined) {
@@ -42,7 +51,6 @@ export function revertPolicy(raw: Envelope[], policy: Policy, boundary?: string)
       return Math.max(time, source.created)
     }, 0)
     if (active.slice(cut).some((message) => message.info.time.created < latest)) throw new Error("History after the retained prefix is not new input; original data is preserved")
-    for (let at = 0; at < cut; at++) if (policy.sources[at].hash !== historyHash([active[at]])) throw new Error("Retained history prefix changed; original data is preserved")
     const missing = policy.sources.slice(cut)
     unavailable = new Set(missing.map((source) => source.id))
     const placeholders: Envelope[] = missing.map((source) => ({

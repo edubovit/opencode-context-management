@@ -5,10 +5,11 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { testRender } from "@opentui/solid"
-import { createSignal } from "solid-js"
+import { createSignal, onCleanup } from "solid-js"
 import { KeyCodes } from "@opentui/core/testing"
-import { RGBA, type BoxRenderable, type ScrollBoxRenderable, type SelectRenderable, type TextRenderable } from "@opentui/core"
+import { RGBA, type BoxRenderable, type KeyEvent, type ScrollBoxRenderable, type SelectRenderable, type TextRenderable } from "@opentui/core"
 import type { OpenCodeClient } from "@opencode/client"
+import type { KeymapLayer, Route } from "@opencode/plugin/tui/context"
 import type { InspectorUI } from "../src/ui.ts"
 import { themeFixture } from "./theme-fixture.ts"
 import { Inspector } from "../src/inspector.tsx"
@@ -57,12 +58,17 @@ async function renderInspector(t: { after(fn: () => Promise<void>): void }, widt
   if (runtime) await storage.saveCapture(runtime)
   const controller = new Controller(host, data.session.id, settings(options), storage)
   const navigations: string[] = []
-  let inputMode = "context-manager"
+  const [inputMode, setInputMode] = createSignal("context-manager")
+  const [route, setRoute] = createSignal<Route>({ type: "plugin", id: "context-manager", name: "context-manager", data: { sessionID: data.session.id } })
+  let layer: KeymapLayer | undefined
   const [theme, setTheme] = createSignal(themeFixture())
   const api = {
-    app: { version: "2.5.1" }, keymap: { mode: { current: () => inputMode, push: () => () => {} } },
+    app: { version: "2.5.1" }, keymap: {
+      mode: { current: inputMode, push: () => () => {} },
+      layer(factory: () => KeymapLayer) { layer = factory(); onCleanup(() => { layer = undefined }) },
+    },
     theme: new Proxy(theme(), { get: (_, key) => Reflect.get(theme(), key) }),
-    ui: { toast: { show: () => {} }, router: { navigate: (route: { type: string }) => { navigations.push(route.type) } } },
+    ui: { toast: { show: () => {} }, router: { current: route, navigate: (route: { type: string }) => { navigations.push(route.type) } } },
   } as unknown as InspectorUI
   const screen = await testRender(() => <Inspector api={api} controller={controller} sessionID={data.session.id} />, { width, height })
   t.after(async () => {
@@ -87,7 +93,7 @@ async function renderInspector(t: { after(fn: () => Promise<void>): void }, widt
   }
   return {
     ...fixture, ...input, controller, screen, title, navigations, compact, modeAt, setTheme,
-    setInputMode: (mode: string) => { inputMode = mode },
+    setInputMode, route, setRoute, layer: () => layer,
   }
 }
 
@@ -287,6 +293,7 @@ const child = (id: string) => ({ id, title: id, agent: "worker", model: "fixture
 test("the writable route tracks its remote and returns to the original session", async () => {
   const { data } = fixtureHost()
   let inspections = 0
+  let config = settings()
   const remotes = new Set<ReturnType<typeof remoteHost>>()
   const destinations: unknown[] = []
   const api = {
@@ -299,7 +306,7 @@ test("the writable route tracks its remote and returns to the original session",
       inspect: async () => {
         inspections++
         return {
-          version: VERSION, settings: settings(), session: data.session, messages: data.messages,
+          version: VERSION, settings: config, session: data.session, messages: data.messages,
           models: [data.model], auto: { strategy: "AUTO_PER_TURN" },
         }
       },
@@ -314,6 +321,9 @@ test("the writable route tracks its remote and returns to the original session",
     assert.match(frame(), /Summary  test\/model/)
     key("f")
     await until(() => inspections === 2 && frame().includes("Ready."))
+    config = settings({ autocompaction: { headroom: 9000 } })
+    key("f")
+    await until(() => frame().includes("settings changed"))
     esc()
     await until(() => destinations.length === 1)
     assert.deepEqual(destinations, [{ type: "session", sessionID: data.session.id }])
@@ -614,6 +624,7 @@ test("native modal input ownership blocks inspector actions and resumes cleanly"
 test("overview stays quiet, keeps totals visible, and exposes complete diagnostics through v", async (t) => {
   const runtime: RuntimeCapture = {
     sessionID: "ses_test", time: 1, model: { providerID: "test", modelID: "model" }, variant: "high", warnings: [], system: [], tools: [],
+    limits: { inputLimit: 168000, threshold: 138000, derived: false },
     budget: { tokens: 100000, local: 80000, source: "provider-matched", multiplier: 1.3, added: 0, removed: 0 },
   }
   const view = await setup(t, 120, 30, undefined, {}, runtime)
@@ -632,7 +643,8 @@ test("overview stays quiet, keeps totals visible, and exposes complete diagnosti
   await view.type("v")
   await view.until(() => !!find("cm-diagnostics"))
   const details = (find("cm-diagnostics") as TextRenderable).plainText
-  for (const text of ["LOCAL CONTEXT", "SELECTED RANGES (1)", "Session: ses_test", "Context tokenizer", "provider-matched", "missing is not zero"])
+  for (const text of ["LOCAL CONTEXT", "SELECTED RANGES (1)", "Session: ses_test", "Context tokenizer", "provider-matched", "missing is not zero",
+    "Captured model: test/model", "Guard capacity: 168,000", "threshold 138,000"])
     assert.ok(details.includes(text), text)
   await view.type("v")
   await view.until(() => (find("cm-diagnostics") as TextRenderable).plainText.startsWith("[user"))
@@ -982,6 +994,59 @@ test("fullscreen summary is read-only until manual edit; save appends a revision
   await type("u")
   assert.equal(readPolicy(data.session).operations.length, 2)
   assert.match((await controller.summary(id)).text, /MANUAL_KEEP/)
+})
+
+test("summary request shortcuts yield to dialogs and changed routes and expire with the textarea", async t => {
+  const view = await setup(t, 80, 24, ({ data }) => {
+    const op = { ...operation("brief", [turns(data.messages)[0]]), summary: "SAVED SUMMARY" }
+    data.session.metadata![KEY] = append(emptyPolicy(data.session.id), op)
+  })
+  view.key("return")
+  await view.until(() => view.frame().includes("Summary reader"))
+  assert.equal(view.layer(), undefined)
+  await view.type("r")
+  await view.until(() => !!view.find("cm-summary-request"))
+  const layer = view.layer()!
+  const model = layer.commands!.find(command => command.bind === "ctrl+o")!.run
+  const effort = layer.commands!.find(command => command.bind === "ctrl+t")!.run
+  assert.equal(layer.mode, "context-manager")
+  assert.equal(layer.target?.(), view.find("cm-summary-request"))
+  await view.type("Keep")
+  view.setInputMode("modal")
+  assert.equal(model(), false)
+  await view.type("native")
+  view.setInputMode("context-manager")
+  const route = view.route()
+  assert.ok(route.type === "plugin")
+  view.setRoute({ ...route, data: { sessionID: "different" } })
+  assert.equal(effort(), false)
+  view.key("s", { ctrl: true })
+  // A bare Escape can arrive after the next frame. Keep the other session active until the key is decoded.
+  let escaped = false
+  const onKey = (key: KeyEvent) => { if (key.name === "escape") escaped = true }
+  view.screen.renderer.keyInput.on("keypress", onKey)
+  try {
+    view.esc()
+    await view.until(() => escaped)
+  } finally { view.screen.renderer.keyInput.off("keypress", onKey) }
+  assert.ok(view.find("cm-summary-request"))
+  view.setRoute(route)
+  await view.until(() => !!layer.target?.()?.focused)
+  model()
+  await view.until(() => view.frame().includes("Choose compaction model"))
+  assert.equal(effort(), false)
+  await view.type("filter")
+  view.esc()
+  await view.until(() => view.frame().includes("MODEL REQUEST"))
+  await view.type(" this")
+  await view.until(() => view.frame().includes("Keep this"))
+  view.esc()
+  await view.until(() => !view.find("cm-summary-request"))
+  assert.equal(view.layer(), undefined)
+  await view.type("r")
+  await view.until(() => !!view.find("cm-summary-request"))
+  assert.equal(model(), false, "A previous request's handler cannot act on a new textarea")
+  assert.equal(view.data.jobs, 0)
 })
 
 test("model edits use fresh summary-only dialogue, review/revise before apply, then dispose", async (t) => {

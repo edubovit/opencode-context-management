@@ -13,6 +13,7 @@ export function helperResponse(messages: readonly SessionMessageInfo[], admitted
 
   // A continuation that stops normally cannot repair a partial or empty draft.
   for (const reply of replies) {
+    if (reply.rawFinish === "reasoning_deadline_exceeded") throw new Error("Summarizer reached its reasoning deadline; incomplete draft rejected")
     if (reply.finish === "length") throw new Error("Summarizer reached the host/provider output limit; incomplete draft rejected")
     if (reply.finish !== "stop" || !reply.time.completed) throw new Error(`Summarizer did not finish successfully (${reply.finish ?? "unfinished"})`)
     if (!reply.content.some(part => part.type === "text" && part.text.trim())) throw new Error("Summarizer returned an empty result")

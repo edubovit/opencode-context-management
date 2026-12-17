@@ -33,7 +33,7 @@ try {
       await remote.host.auto!.command(session.id, { action: "strategy", strategy: "MANUAL" })
       const text = oversized ? "Routed budget ".repeat(6000) : "Routed budget small request"
       const before = test.requests.length
-      const wait = () => test.client.session.wait(target, { signal: AbortSignal.timeout(45000) })
+      const wait = () => test.client.experimental.session.wait(target, { signal: AbortSignal.timeout(45000) })
       const prompt = () => test.client.session.prompt({ ...target, text })
       if (hidden) {
         const stop = new AbortController()

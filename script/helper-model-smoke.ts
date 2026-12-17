@@ -71,7 +71,7 @@ try {
       const probe = await client.session.create({ location, title: "Default probe" })
       assert.equal(probe.model, undefined)
       await client.session.prompt({ sessionID: probe.id, text: "Which model handles a fresh session?" })
-      await client.session.wait({ sessionID: probe.id }, { signal: AbortSignal.timeout(30000) })
+      await client.experimental.session.wait({ sessionID: probe.id }, { signal: AbortSignal.timeout(30000) })
       const models = test.calls.filter(call => call.scope.sessionID === probe.id).map(call => call.wire.model)
       checks.push(`${purpose} on ${helper}: active default ${active}, retained default ${retained}, fresh request ${models.join(",")}`)
       assert.deepEqual([active, retained, ...models], [control, control, control])

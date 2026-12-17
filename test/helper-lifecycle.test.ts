@@ -53,6 +53,25 @@ test("archive failure retires the helper and unload retries a failed removal", a
   assert.deepEqual([...mock.sessions.keys()], [sessionID])
 })
 
+test("a concurrent native deletion completes cleanup only for the exact owned helper", async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const id = await adapter.host.createJob("summary", sessionID)
+  let missing = sessionID
+  mock.context.session.remove = async () => {
+    throw { _tag: "SessionNotFoundError", sessionID: missing, message: `Session not found: ${missing}` }
+  }
+  await assert.rejects(adapter.host.remove(id), { sessionID })
+  assert.equal(adapter.owns(id, sessionID, true), true)
+  assert.equal(adapter.owns(id, sessionID), false)
+  missing = id
+  mock.sessions.delete(id)
+  await Promise.all([adapter.host.remove(id), adapter.host.remove(id)])
+  assert.equal(adapter.owns(id, sessionID, true), false)
+  await assert.rejects(adapter.host.remove(id), /Only owned/)
+})
+
 for (const race of ["owner moved", "owner deleted", "unload"] as const) test(`${race} during helper archiving cannot publish a stale job`, async () => {
   const mock = mockContext()
   const adapter = pluginHost(mock.context)

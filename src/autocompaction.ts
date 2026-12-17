@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Controller, type Loaded } from "./controller.ts"
 import type { Host } from "./host-contract.ts"
-import { requireNoUndo, type Model, type ModelChoice, type Session } from "./model.ts"
+import { requireNoUndo, summaryModel, type Model, type ModelChoice, type Session } from "./model.ts"
 import { AUTO_KEY, STRATEGIES, inputBudget, strategy, unavailableLimits, type AutoCommand, type AutoControl, type AutoState, type AutoWarning, type Expected, type Pause, type Strategy } from "./auto-state.ts"
 import { nextCleanup, type AutoMode } from "./auto-plan.ts"
 import { checkpointProtection, initialProtection, maintenanceChanges, matchesProtection, structuralProtection, type Protection } from "./auto-protection.ts"
@@ -242,8 +242,7 @@ export class Autocompaction implements AutoControl {
 
   private start(gate: Gate, mode: AutoMode, choice?: ModelChoice) {
     this.requireGate(gate)
-    const helper = this.config.summarizer
-    const model = choice ?? (helper.modelID ? undefined : { ...gate.inheritedModel, variant: helper.variant ?? gate.inheritedModel.variant })
+    const model = choice ?? summaryModel(gate.inheritedModel, this.config.summarizer)
     void this.automatic(gate, mode, model).catch((error) => {
       if (!gate.active) return
       gate.active = false

@@ -34,7 +34,7 @@ const controller = async (id: string) => {
 }
 const send = async (id: string, text: string) => {
   await test.client.session.prompt({ sessionID: id, text })
-  await test.client.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(90000) })
+  await test.client.experimental.session.wait({ sessionID: id }, { signal: AbortSignal.timeout(90000) })
   const current = await info(id)
   assert.equal(current.outcome, "succeeded", JSON.stringify((await native(id)).at(-2)))
   return current
@@ -72,7 +72,7 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
   assert.deepEqual(meaning((await value.load()).blocks), meaning(expected), `${label}: staged prefix`)
   assert.equal(hash((await info(id)).metadata?.[KEY]), beforePolicy, "staging keeps redo state")
   await test.client.session.revert.clear({ sessionID: id })
-  await test.client.session.wait({ sessionID: id })
+  await test.client.experimental.session.wait({ sessionID: id })
   assert.deepEqual((await value.load()).blocks, before.blocks, `${label}: redo restores full blocks`)
   const redone = await native(id)
   assert.deepEqual(redone.filter((message) => beforeNative.some((old) => old.id === message.id)), beforeNative)
@@ -84,7 +84,7 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
     value = await controller(id)
     assert.deepEqual(meaning((await value.load()).blocks), meaning(expected))
     await test.client.session.revert.clear({ sessionID: id })
-    await test.client.session.wait({ sessionID: id })
+    await test.client.experimental.session.wait({ sessionID: id })
     assert.deepEqual((await value.load()).blocks, before.blocks, `${label}: redo after restart restores full blocks`)
     await stage()
   }
@@ -106,7 +106,7 @@ async function probe(value: Controller, label: string, cut: number, restart = fa
   assert.deepEqual(meaning(after.blocks.slice(0, expected.length)), meaning(expected))
   assert.equal(after.blocks.length, expected.length + 1)
   await test.client.session.revert.clear({ sessionID: id })
-  await test.client.session.wait({ sessionID: id })
+  await test.client.experimental.session.wait({ sessionID: id })
   assert.deepEqual((await native(id)).filter((message) => message.type === "user"), afterUsers)
   if (restart) {
     await test.restart()
@@ -167,7 +167,7 @@ try {
   assert.deepEqual(await native(fork.id), copied)
   assert.equal(requests(fork.id).length, 0)
   await test.client.session.revert.clear({ sessionID: fork.id })
-  await test.client.session.wait({ sessionID: fork.id })
+  await test.client.experimental.session.wait({ sessionID: fork.id })
   const awake = await native(fork.id)
   assert.deepEqual(awake.slice(0, copied.length), copied)
   const appended = awake.slice(copied.length).filter(message => message.type !== "idle")
@@ -212,11 +212,13 @@ try {
       await writeFile(path.join(test.root, "revert-staged.screen.txt"), screen)
       assert.deepEqual((await value.load()).blocks.map((block) => block.kind), Array(7).fill("turn"))
       const before = requests(value.sessionID).length
-      tui.keys("_EDITED\r")
+      tui.keys("_EDITED")
+      await seen(/TURN_08_RAW_EDITED/)
+      tui.keys("\r")
       await test.until(async () => !(await info(value.sessionID)).revert, "UI submit commits revert")
       await test.until(async () => (await native(value.sessionID)).some(message => message.type === "user" && message.text === "TURN_08_RAW_EDITED"), "edited UI prompt admitted after revert commit")
       await test.until(() => requests(value.sessionID).length > before, "edited UI prompt reaches provider")
-      await test.client.session.wait({ sessionID: value.sessionID }, { signal: AbortSignal.timeout(60000) })
+      await test.client.experimental.session.wait({ sessionID: value.sessionID }, { signal: AbortSignal.timeout(60000) })
       assert.equal((await info(value.sessionID)).outcome, "succeeded")
       assert.equal(requests(value.sessionID).length, before + 1)
       tui.keys("/context-manager")

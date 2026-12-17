@@ -42,6 +42,13 @@ test("last-request forecast is separate from local counts and uses the input bud
   assert.equal(budgetView(data, { strategy: "AUTO_PER_TURN" }, 20000).threshold, 160000)
 })
 
+test("the historical guard retains the routed model's threshold after a catalog or headroom change", () => {
+  const data = loaded()
+  data.session.model!.id = "router"
+  data.runtime.limits = { inputLimit: 120000, threshold: 100000, derived: false }
+  assert.equal(budgetView(data, { strategy: "AUTO_SESSION" }, 30000).threshold, 100000)
+})
+
 test("live pauses use their frozen threshold and reading, not the last capture or current model limits", () => {
   const display = budgetView(loaded(), { strategy: "MANUAL", pause: {
     id: "pause", userID: "msg_user", phase: "manual", tokens: 670000, threshold: 600000, inputLimit: 620000, derived: false, message: "Reduce context",

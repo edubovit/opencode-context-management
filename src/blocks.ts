@@ -32,6 +32,11 @@ export function blockMessages(blocks: Block[]) {
   return blocks.flatMap(block => block.messages)
 }
 
+// Only automation tasks have both the synthetic native kind and a normalized user role.
+export function isTurnPrompt(info?: Envelope["info"]) {
+  return info?.role === "user" && (info.kind === "user" || info.kind === "synthetic")
+}
+
 export function turns(messages: Envelope[]): Block[] {
   const result: Block[] = []
   for (const message of messages) {
@@ -70,7 +75,7 @@ function segmentClosed(messages: Envelope[], subturn?: Block["subturn"]) {
   if (!subturn && first?.role !== "user") {
     return first?.kind === "shell" && messages.every(m => m.info.kind === "shell" || m.info.kind === "synthetic") && summaryStart(messages)
   }
-  const last = messages.findLast(message => message.info.kind === "user" || message.info.kind === "assistant")?.info
+  const last = messages.findLast(message => isTurnPrompt(message.info) || message.info.kind === "assistant")?.info
   return last?.role === "assistant" && !!last.time.completed && !!last.finish && !["tool-calls", "unknown"].includes(last.finish) &&
     !messages.some(message => message.parts.some(part => part.type === "tool" && ["pending", "running"].includes(part.state.status)))
 }
