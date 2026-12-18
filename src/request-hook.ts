@@ -3,7 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Autocompaction, RequestOwner } from "./autocompaction.ts"
 import { inputBudget } from "./auto-state.ts"
 import { blockMessages } from "./blocks.ts"
-import { budgetUnits, estimateBudget, prepareBudget, recordRequest, type BudgetReading, type BudgetState, type BudgetUnit } from "./budget.ts"
+import { BUDGET_VERSION, budgetUnits, estimateBudget, prepareBudget, recordRequest, type BudgetReading, type BudgetState, type BudgetUnit } from "./budget.ts"
 import { AGENT, EDIT_AGENT, type Settings } from "./config.ts"
 import { hash, historyHash } from "./fingerprint.ts"
 import { protectedMessages } from "./history.ts"
@@ -41,7 +41,7 @@ type Projection = ReturnType<typeof projectContext> & { key: string; units?: Bud
 function accounting(
   event: SessionContext, native: SessionMessageInfo[], raw: Envelope[], policy: Policy,
   route: Awaited<ReturnType<typeof requestRoute>>,
-  previous: BudgetState | undefined, multiplier: number,
+  previous: BudgetState | undefined,
 ) {
   const { scope, basis, credentialHash, reportsAvailable } = route
   const target = { ...event.model, credentialHash }
@@ -54,7 +54,7 @@ function accounting(
     return cached
   }
   const initial = project(policy)
-  const identity = { scope, model: event.model, agent: event.agent, credentialHash, reportsAvailable }
+  const identity = { scope, model: event.model, agent: event.agent, credentialHash, reportsAvailable, previousEffort: route.previousEffort }
   const state = prepareBudget(identity, native, initial.messages, event.system, event.tools, basis, initial.key, previous, response => {
     const position = native.findIndex(message => message.id === response.id)
     const future = new Set(native.slice(position).map(message => message.id))
@@ -65,8 +65,8 @@ function accounting(
   })
   const measure = (candidate: Policy) => {
     const projection = project(candidate)
-    const units = projection.units ??= budgetUnits(projection.messages, event.system, event.tools, basis)
-    const budget = estimateBudget(units, state, multiplier)
+    const units = projection.units ??= budgetUnits(projection.messages, event.system, event.tools, basis, native)
+    const budget = estimateBudget(units, state)
     return { projection, units, budget }
   }
   return { state, measure, estimate: (candidate: Policy) => measure(candidate).budget }
@@ -125,7 +125,7 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
       return
     }
 
-    const route = await requestRoute(ctx, event, current, config, policy.epoch).catch(error => {
+    const route = await requestRoute(ctx, event, current, config, native, policy.epoch).catch(error => {
       if (helper && error instanceof Error) adapter.budgetFailure(sessionID, error.message)
       throw error
     })
@@ -136,9 +136,9 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
     owner.check()
     if (!previous && (current.fork || policy.epoch)) {
       const excludedReports = native.filter(message => message.type === "assistant").map(message => message.id)
-      previous = { version: 2, scope: route.scope, excludedReports }
+      previous = { version: BUDGET_VERSION, scope: route.scope, excludedReports }
     }
-    const { state, estimate, measure } = accounting(event, native, raw, policy, route, previous, config.autocompaction.estimateMultiplier)
+    const { state, estimate, measure } = accounting(event, native, raw, policy, route, previous)
     const limits = inputBudget(route.model, helper ? 0 : config.autocompaction.headroom)
     await persist(sessionID, owner, () => store.saveBudget(sessionID, state))
     owner.check()

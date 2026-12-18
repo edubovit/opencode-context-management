@@ -16,10 +16,10 @@ export function budgetView(loaded: Pick<Loaded, "session" | "models" | "runtime"
   const reading = pause ? pause.accounting : loaded?.runtime?.budget
   const label = pause ? "Live guard" : "Last request guard"
   const tokens = pause?.tokens ?? reading?.tokens
-  const source = !reading ? pause ? "Local estimate" : "No request estimate yet"
-    : reading.source === "provider-matched" ? "Provider-based estimate"
-    : reading.source === "provider-unpaired" ? "Unpaired estimate"
-    : `Local estimate ×${reading.multiplier}`
+  const source = !reading && !pause ? "No request estimate yet"
+    : reading?.source === "provider-matched" ? "Provider-based estimate"
+    : reading?.source === "provider-unpaired" ? "Unpaired estimate"
+    : "Local estimate"
   if (pause) return { label, tokens, threshold: pause.threshold, source }
   if (!reading) return { label, tokens, source }
   const captured = loaded?.runtime

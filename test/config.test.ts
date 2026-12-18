@@ -68,17 +68,15 @@ test("numeric settings reject coercion and explicit null instead of silently usi
 test("automatic defaults, numeric bounds and paired model settings are validated in one place", () => {
   for (const input of [undefined, {}, { autocompaction: {} }])
     assert.deepEqual(settings(input).autocompaction, {
-      headroom: 30000, estimateMultiplier: 1.3, lastResortKeepTokens: 20000, minRangeTokens: 10000,
+      headroom: 30000, lastResortKeepTokens: 20000, minRangeTokens: 10000,
       splitThresholdTokens: 100000, maxSubturnTokens: 50000,
     })
   assert.equal(settings({ autocompaction: { minRangeTokens: 5000 } }).autocompaction.headroom, 30000)
   for (const headroom of [0, 20000, 40000]) assert.equal(settings({ autocompaction: { headroom } }).autocompaction.headroom, headroom)
   for (const minRangeTokens of [0, 5000, 20000]) assert.equal(settings({ autocompaction: { minRangeTokens } }).autocompaction.minRangeTokens, minRangeTokens)
-  assert.equal(settings({ autocompaction: { lastResortKeepTokens: 0, estimateMultiplier: 1.6 } }).autocompaction.estimateMultiplier, 1.6)
   assert.equal(settings({ autocompaction: { lastResortKeepTokens: 0 } }).autocompaction.lastResortKeepTokens, 0)
   for (const key of ["headroom", "lastResortKeepTokens", "minRangeTokens"]) for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1])
     assert.throws(() => settings({ autocompaction: { [key]: value } }), new RegExp(key))
-  for (const estimateMultiplier of [0, -1]) assert.throws(() => settings({ autocompaction: { estimateMultiplier } }), /estimateMultiplier/)
   for (const headShare of [-1, 2]) assert.throws(() => settings({ spill: { headShare } }), /headShare/)
   for (const summarizer of [{ providerID: "alone" }, { modelID: "alone" }]) assert.throws(() => settings({ summarizer }), /both/)
   assert.throws(() => settings({ summarizer: { variant: " " } }), /variant/)
@@ -86,6 +84,16 @@ test("automatic defaults, numeric bounds and paired model settings are validated
   const first = settings()
   first.tokenizer.overrides["test/model"] = "cl100k_base"
   assert.deepEqual(settings().tokenizer.overrides, {})
+})
+
+test("legacy estimateMultiplier is validated and omitted from settings", () => {
+  const autocompaction = { headroom: 12000, lastResortKeepTokens: 0 }
+  const expected = settings({ autocompaction })
+  for (const estimateMultiplier of [1, 1.3, 1.6, 100])
+    assert.deepEqual(settings({ autocompaction: { ...autocompaction, estimateMultiplier } }), expected)
+  for (const estimateMultiplier of [-1, 0, 0.99])
+    assert.throws(() => settings({ autocompaction: { estimateMultiplier } }), /autocompaction\.estimateMultiplier/)
+  assert.throws(() => settings({ autocompaction: { estimateMultiplier: 1, unknown: 1 } }), /Unknown setting: unknown/)
 })
 
 test("subturn defaults and partial overrides preserve independent settings", () => {

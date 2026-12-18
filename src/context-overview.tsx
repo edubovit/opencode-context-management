@@ -27,7 +27,7 @@ export function ContextOverview(props: {
       <text height={1} wrapMode="none" truncate fg={theme().text.muted}>{props.budget.threshold !== undefined ? props.budget.label === "Live guard" ? "Cleanup threshold" : "Current cleanup threshold" : props.budget.note}</text>
       <text height={1} wrapMode="none" truncate fg={theme().text.muted}>{props.budget.source}</text>
     </Show>
-    <text height={1} marginTop={1} fg={theme().text.muted}>{props.selected ? "Selected text" : "Text breakdown"}</text>
+    <text height={1} marginTop={1} fg={theme().text.muted}>{props.selected ? "Selected content" : "Breakdown"}</text>
     <For each={breakdown(props.counts)}>{(row) => <box height={1} flexShrink={0} flexDirection="row" gap={1}>
       <text width={12} wrapMode="none" truncate fg={theme().text.base}>{row.label}</text>
       <text flexGrow={1} minWidth={0} wrapMode="none" truncate fg={theme().text.muted}>{meter(row.value, Math.max(1, props.counts.total), Math.max(1, props.width - 22))}</text>

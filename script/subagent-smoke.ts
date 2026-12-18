@@ -61,7 +61,13 @@ test.respond((wire, scope) => {
   }
   return undefined
 })
-test.usage((wire, scope) => helper(wire.messages) ? undefined : leaves.has(scope.sessionID) ? { input: largeLeaves.has(scope.sessionID) ? leaves.get(scope.sessionID) === 1 ? 80000 : leaves.get(scope.sessionID) === 2 ? 130000 : 40000 : leaves.get(scope.sessionID) === 1 ? 10500 : 2000, output: 100 } : undefined)
+test.usage((wire, { sessionID }) => {
+  const step = leaves.get(sessionID)
+  if (!step || helper(wire.messages)) return
+  if (!largeLeaves.has(sessionID)) return { input: step === 1 ? 10500 : 2000, output: 100 }
+  // The second ~15k tool result must cross the 166k threshold on its own.
+  return { input: step === 1 ? 80000 : step === 2 ? 156000 : 40000, output: 100 }
+})
 const controller = async (id: string) => {
   const remote = remoteHost(test.client, id)
   const initial = await remote.load()

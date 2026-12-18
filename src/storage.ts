@@ -52,7 +52,16 @@ export class Storage {
       throw error
     }
   }
-  capture(sessionID: string) { return this.read<RuntimeCapture>(`capture-${hash(sessionID)}.json`) }
+  async capture(sessionID: string) {
+    const capture = await this.read<RuntimeCapture>(`capture-${hash(sessionID)}.json`)
+    // A previous release's scaled forecast would be misleading under the
+    // current labels. Keep the rest of the observation and leave disk intact.
+    if (capture?.budget && "multiplier" in capture.budget) {
+      delete capture.budget
+      capture.warnings.push("The previous request used older accounting. The next request will refresh the forecast.")
+    }
+    return capture
+  }
   saveCapture(value: RuntimeCapture) { return this.write(`capture-${hash(value.sessionID)}.json`, value) }
   async budget(sessionID: string): Promise<BudgetState | undefined> {
     const value = await this.read<unknown>(`budget-${hash(sessionID)}.json`)

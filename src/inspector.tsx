@@ -303,7 +303,7 @@ export function Inspector(props: {
           <text fg={api.theme.text.muted}>{auto().strategy === "MANUAL" ? "Manual" : auto().strategy === "AUTO_PER_TURN" ? "Auto / turn" : "Auto / session"}</text>
         </box>
         <box height={narrow() ? 2 : 1} flexShrink={0} flexDirection={narrow() ? "column" : "row"} gap={narrow() ? 0 : 2}>
-          <text id="cm-context-total" height={1} flexGrow={1} minWidth={0} wrapMode="none" truncate fg={api.theme.text.base}>{`Local text  ${content.localTotal()}`}</text>
+          <text id="cm-context-total" height={1} flexGrow={1} minWidth={0} wrapMode="none" truncate fg={api.theme.text.base}>{`Local total  ${content.localTotal()}`}</text>
           <text id="cm-selected-total" height={1} flexShrink={0} wrapMode="none" truncate
             fg={content.hasSelection() ? api.theme.text.formfield.selected : api.theme.text.muted}>{content.selectedTotal()}</text>
         </box>

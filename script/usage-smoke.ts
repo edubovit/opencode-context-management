@@ -47,7 +47,7 @@ try {
     await send(controller.sessionID, "USAGE_BASE " + "Earlier useful facts. ".repeat(1200))
     const fallback = await accounting(controller)
     assert.equal(fallback?.source, "local-fallback")
-    assert.equal(fallback?.multiplier, 1.3)
+    assert.equal(fallback?.tokens, fallback?.local)
     assert.ok(fallback!.tokens <= 10000)
     const first = await test.client.session.context({ sessionID: controller.sessionID })
     const response = first.findLast((message) => message.type === "assistant")!
@@ -463,7 +463,7 @@ try {
       assert.equal(migrated?.source, "provider-unpaired")
       assert.equal(migrated?.reported?.input, 26959)
       assert.ok(migrated!.tokens >= 27012 && migrated!.tokens < 50000, JSON.stringify(migrated))
-      assert.equal((await storage.read<{ version: number }>(`budget-${hash(media.sessionID)}.json`))?.version, 2)
+      assert.equal((await storage.read<{ version: number }>(`budget-${hash(media.sessionID)}.json`))?.version, 3)
       assert.equal((await controller.load()).policy.operations.length, 0)
       await send(media.sessionID, "Pair a fresh request using the corrected image count")
       assert.equal((await accounting(controller))?.source, "provider-matched")

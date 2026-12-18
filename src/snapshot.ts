@@ -10,11 +10,11 @@ export function snapshot(sessionID: string, hostVersion: string, blocks: Block[]
   const messages = blockMessages(blocks)
   const fingerprint = historyHash(messages)
   return {
-    schemaVersion: 8, pluginVersion: VERSION, hostVersion, sessionID, created: new Date().toISOString(),
+    schemaVersion: 9, pluginVersion: VERSION, hostVersion, sessionID, created: new Date().toISOString(),
     kind: "current-effective-context", stage: "effective normalized transcript, not canonical hook messages or a provider request",
     historyHash: fingerprint, policy, runtime: runtime ?? null, tokenizer, lastReportedUsage: usage ?? null,
     warnings: [
-      "Local token estimates are not exact provider request counts or billing. Framing, media and hidden/provider-specific overhead are not counted.",
+      "Local totals estimate retained encrypted reasoning from reported generation usage when available. Actual replay can differ. Content totals exclude provider framing and media.",
       ...(tokenizer.source === "fallback" ? ["No verified tokenizer mapping for this model; an explicit fallback encoding is being used."] : []),
       "Not an exact provider request. Later hooks, permission filtering and provider conversion can change context.",
       "Tool inventory is a hook-stage observation, not complete final/MCP schemas. Missing is not zero.",

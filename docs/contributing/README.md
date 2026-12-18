@@ -60,7 +60,7 @@ Run one suite with `node --import tsx script/<name>-smoke.ts /absolute/path/to/o
 | Suite | What to verify |
 | --- | --- |
 | `host` | Discovery, real hooks and RPC, reductions and edits, refusal, streamed progress, Stop with pending input, movement, reload, restart and inspector controls |
-| `usage`, `routed-model` | Report matching, route and effort changes, cache recovery, media filtering, helper limits, routed capacity, held tokenizer and refusal before dispatch |
+| `usage`, `effort`, `routed-model` | Report matching, append-only effort switches on OpenAI Responses, encrypted reasoning replay, cache recovery, media filtering, helper limits, routed capacity, held tokenizer and refusal before dispatch |
 | `nested-tool`, `shell-summary` | Direct spill versus intermediate return, original pairs and attachments, foreground and background shell placement |
 | `subagent`, `continuation`, `observation` | Child ownership, exact-once delivery after primary idle, active and nested agents, passive refresh and navigation without mutation |
 | `auto-range`, `subturn` | Exact range boundaries, split/merge, tool-only continuation summary and layered restoration, final-subturn protection, last-resort log and toast |
@@ -93,7 +93,7 @@ All paths below are relative to `src/`.
 | History | `normalize.ts`, `model.ts`, `fingerprint.ts`, `history.ts` | Native identity, model visibility, stable hashes and active spans |
 | Ledger replay | `ledger.ts`, `context.ts`, `blocks.ts`, `operations.ts`, `pruning.ts` | Decode, group, apply ordered edits, retain pre-images and expand layers |
 | Fork and undo | `fork.ts`, `revert.ts`, `retention.ts` | Prove history correspondence, rebuild only retained layers and ownership |
-| Request dispatch | `request-hook.ts`, `request-route.ts`, `projection.ts`, `tool-result.ts`, `budget.ts` | Resolve route and account, edit current canonical messages, forecast and record the outgoing request |
+| Request dispatch | `request-hook.ts`, `request-route.ts`, `projection.ts`, `tool-result.ts`, `budget.ts`, `budget-units.ts`, `reasoning.ts` | Resolve route and account, edit current canonical messages, forecast and record the outgoing request |
 | Automatic cleanup | `autocompaction.ts`, `auto-state.ts`, `auto-plan.ts`, `auto-protection.ts`, `last-resort.ts` | Own a held hook, plan the next step, authorize edits and release or reject the request |
 | Manual edits | `controller.ts`, `ranges.ts`, `compaction.ts`, `subturn-plan.ts` | Resolve selections, plan legal splits, verify snapshots and apply one checked batch |
 | Summary dialogue | `prompts/`, `batch.ts`, `summarize.ts`, `summary-editor.ts` | Prompt text, frozen inputs, parallel attempts, reviews, proposals and application |
@@ -121,8 +121,8 @@ Read `session.context` in the invoking public Effect hook or RPC context. The Pr
 | --- | --- |
 | Session ledger | `opencode_context_manager` metadata; write format **15**, read **7–15** |
 | Strategy and pause notice | Separate metadata; only an in-memory gate owns a live pause |
-| Effective export | Schema **8** |
-| Usage cache | Format **2**; hashes and counts, never request text |
+| Effective export | Schema **9**; guard readings omit the retired multiplier |
+| Usage cache | Format **3**; rebuild v1 and v2 samples, retaining scope and exclusions. Store hashes, message IDs and counts only. |
 
 Decode older ledgers in memory. Never reset malformed or foreign state, guess missing proof, rewrite frozen hashes or remove the codecs that saved rules need. Older readers cannot necessarily read new operations. Normal maintenance only appends: `turnEnds`, `subturnOrigins`, `sources` and `epoch` are immutable.
 
@@ -154,8 +154,10 @@ Coalesce initialization and recheck policy, history, location, revert and dispos
 
 - Require `compaction.auto: false`. Claim primary request ownership before the first asynchronous read, including on tool continuations. Drain any already-admitted predecessor artifact writes before reading a successor's baseline.
 - Match reports by request prefix, model, route, agent, variant, tokenizer and settings. Hash configured identity, capabilities, compatibility, effort and tool changes without persisting secrets. Ignore failed, filtered, unknown or incomplete responses. Count input and cache reads/writes once, and output and reasoning once.
+- For an effort-only switch, require support for chronological updates and agreement between the saved native switches and the appended markers. Reconstruct the prior scope including earlier markers, variant settings and overrides. Only a paired report can cross that boundary. Keep the current scope and session selection strict for a held request.
+- Use reported reasoning once per assistant step when matching encrypted content survives projection. Add only the remainder above visible reasoning text. The usage cache never contains ciphertext. The provider can discard replayed reasoning, so the generated total estimates its contribution. Keep character counts and helper source text independent of that estimate.
 - Use `integration.connection.active` only for connection identity. A sample can miss a concurrent switch; the hook does not expose the resolved credential. Never resolve credentials. A different known stored account can explain an absent empty signed reasoning part; readable content and tool pairs still require exact evidence. Expansion always uses the current hook's entries.
-- Compare against the effective target's input capacity minus headroom. Unknown target limits fail closed. Keep output caps intact. With a matched or reconstructed anchor, forecast `ceil(max(local, input + output + added × multiplier − removed))`. Use at least the configured multiplier or observed input/local ratio. Keep unexplained overhead. Use media allowances for typed attachments, not their base64 text.
+- Compare against the effective target's input capacity minus headroom. Unknown target limits fail closed. Keep output caps intact. Use the local estimate directly without an anchor. For a matched request, forecast `input + output + added − credit`. Credit removals at their local cost, capped by their share of measured usage rounded down, separately for the prompt and the reply. This preserves unexplained overhead and prevents a local overcount from erasing the retained reply. For a reconstructed report only, keep the current local count as a floor. Use media allowances for typed attachments, excluding encoded bytes. Protect the last-resort tail using visible text and media alone because prefix replacement can invalidate encrypted reasoning.
 - Protect steered and active inputs, including synthetic input preceding a steer. A summary may end at the preceding closed answer without persisting a partition. Only the final active subturn becomes the protected tail after a valid split. Follow the [range and fallback rules](../../README.md#how-auto-chooses-a-range); only a live AUTO owner may summarize inside the protected span after verifying the exempt tail.
 - Last resort uses prefix-only helpers, at most four rounds and 64 calls, and requires a complete fitting result. Log once via the inherited Effect logger and emit the warning RPC event. Warnings do not navigate or grant authority.
 - Manual writes go through `Controller.applyOperations`. Initial pause publication and maintenance check revision, fingerprint, idle or gate authority, protected history and native undo. Recheck after awaited reads; invoke the local synchronous guard immediately before native persistence. Only `{ revision, fingerprint }` crosses RPC as a precondition. Do not promise rollback after admission or a transaction against external writers.

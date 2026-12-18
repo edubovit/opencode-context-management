@@ -13,7 +13,7 @@ test("compact display counts preserve scale and the meter clamps without changin
   assert.equal(meter(0, 100, 8), "────────")
 })
 
-test("breakdown groups only measured text and retains the exact total", () => {
+test("breakdown groups categories and retains the exact total", () => {
   const data = distribution(turns(messages()))
   const rows = breakdown(data)
   assert.ok(rows.length <= 4)
@@ -26,7 +26,7 @@ test("breakdown groups only measured text and retains the exact total", () => {
 function loaded() {
   const runtime: RuntimeCapture = {
     sessionID: "ses_test", time: 1, warnings: [], model: { providerID: "test", modelID: "model" }, variant: "high",
-    budget: { tokens: 100000, local: 80000, source: "provider-matched", multiplier: 1.3, added: 0, removed: 0 },
+    budget: { tokens: 100000, local: 80000, source: "provider-matched", added: 0, removed: 0 },
   }
   return { session: session(), models: [model()], runtime }
 }
@@ -42,6 +42,15 @@ test("last-request forecast is separate from local counts and uses the input bud
   assert.equal(budgetView(data, { strategy: "AUTO_PER_TURN" }, 20000).threshold, 160000)
 })
 
+test("a local fallback displays the captured local estimate", () => {
+  const data = loaded()
+  data.runtime.budget = { tokens: 80000, local: 80000, source: "local-fallback", added: 80000, removed: 0 }
+  const display = budgetView(data, { strategy: "AUTO_PER_TURN" }, 30000)
+  assert.equal(display.tokens, 80000)
+  assert.equal(display.threshold, 138000)
+  assert.equal(display.source, "Local estimate")
+})
+
 test("the historical guard retains the routed model's threshold after a catalog or headroom change", () => {
   const data = loaded()
   data.session.model!.id = "router"
@@ -52,12 +61,12 @@ test("the historical guard retains the routed model's threshold after a catalog 
 test("live pauses use their frozen threshold and reading, not the last capture or current model limits", () => {
   const display = budgetView(loaded(), { strategy: "MANUAL", pause: {
     id: "pause", userID: "msg_user", phase: "manual", tokens: 670000, threshold: 600000, inputLimit: 620000, derived: false, message: "Reduce context",
-    accounting: { tokens: 670000, local: 530000, source: "local-fallback", multiplier: 1.3, added: 530000, removed: 0 },
+    accounting: { tokens: 670000, local: 670000, source: "local-fallback", added: 670000, removed: 0 },
   } }, 20000)
   assert.equal(display.label, "Live guard")
   assert.equal(display.tokens, 670000)
   assert.equal(display.threshold, 600000)
-  assert.equal(display.source, "Local estimate ×1.3")
+  assert.equal(display.source, "Local estimate")
 })
 
 test("missing usage, changed models, and invalid limits never get a misleading percentage", () => {

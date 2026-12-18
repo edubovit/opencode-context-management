@@ -96,7 +96,7 @@ n switches local token/character counts. The guard always uses tokens.
 Tab switches panes; below 80 columns, shows one pane at a time.
 The overview meter compares a request estimate to the cleanup threshold.
 Last request is historical, not a recount. Live guard is a held request.
-Local text, provider usage and guard forecasts are different measures.
+Local total, provider usage and guard forecasts are different measures.
 Counts are estimates; media and opaque overhead are not fully known.
 f refreshes. o exports effective context. Exports can contain private data.
 s browses subagents in a read-only observer; /context-agents opens it from a session.

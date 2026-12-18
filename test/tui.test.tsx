@@ -625,16 +625,16 @@ test("overview stays quiet, keeps totals visible, and exposes complete diagnosti
   const runtime: RuntimeCapture = {
     sessionID: "ses_test", time: 1, model: { providerID: "test", modelID: "model" }, variant: "high", warnings: [], system: [], tools: [],
     limits: { inputLimit: 168000, threshold: 138000, derived: false },
-    budget: { tokens: 100000, local: 80000, source: "provider-matched", multiplier: 1.3, added: 0, removed: 0 },
+    budget: { tokens: 100000, local: 80000, source: "provider-matched", added: 0, removed: 0, reported: { messageID: "msg_report", input: 98000, output: 2000 } },
   }
   const view = await setup(t, 120, 30, undefined, {}, runtime)
   const { find } = view
   assert.ok(view.frame().includes("Overview") && view.frame().includes("72%"))
-  assert.ok(view.frame().includes("Text breakdown") && view.frame().includes("Provider-based estimate"))
+  assert.ok(view.frame().includes("Breakdown") && view.frame().includes("Provider-based estimate"))
   for (const text of ["ses_test", "revision", "Context tokenizer", "Runtime inventory", "Last reported usage", "provider-matched"])
     assert.ok(!view.frame().includes(text), text)
   await view.type("  ")
-  await view.until(() => view.frame().includes("Selected (1)") && view.frame().includes("Selected text"))
+  await view.until(() => view.frame().includes("Selected (1)") && view.frame().includes("Selected content"))
   assert.ok(find("cm-context-total") && find("cm-selected-total"))
   const guard = (find("cm-guard-count") as TextRenderable).plainText
   await view.type("n")
@@ -654,6 +654,27 @@ test("overview stays quiet, keeps totals visible, and exposes complete diagnosti
   await view.until(() => !!find("cm-overview") && !find("cm-diagnostics"))
   assert.equal(view.data.jobs, 0)
   assert.equal(readPolicy(view.data.session).revision, 0)
+})
+
+test("local and selected counts include retained encrypted reasoning only in token mode", async t => {
+  const view = await setup(t, 120, 30, ({ data }) => {
+    data.messages = messages(data.session.id, 1)
+    const reply = data.messages[1]
+    const reasoning = reply.parts.find(part => part.type === "reasoning")
+    assert.ok(reply.info.role === "assistant" && reasoning)
+    reply.info.tokens.reasoning = 789
+    reasoning.text = "hint"
+    reasoning.metadata = { reasoningEncryptedContent: "opaque" }
+  })
+  const details = () => (view.find("cm-diagnostics") as TextRenderable | undefined)?.plainText ?? ""
+  await view.type("  v")
+  await view.until(() => details().includes("SELECTED RANGES (1)"))
+  assert.equal(details().match(/Reasoning: 789 ·/g)?.length, 2)
+  assert.match(details(), /reported usage to estimate retained encrypted reasoning/)
+  await view.type("n")
+  await view.until(() => details().includes(" chars"))
+  assert.equal(details().match(/Reasoning: 4 ·/g)?.length, 2)
+  assert.doesNotMatch(details(), /encrypted reasoning/)
 })
 
 test("narrow terminals reveal the wrapped end row across resize and pane remounts without losing ranges", async (t) => {
@@ -681,7 +702,8 @@ test("narrow terminals reveal the wrapped end row across resize and pane remount
   view.key(KeyCodes.TAB)
   await view.until(() => view.frame().includes("Overview") && !view.screen.renderer.root.findDescendantById("cm-ranges"))
   assert.equal(originalList.isDestroyed, true)
-  assert.ok(view.frame().includes("Local text") && view.frame().includes("Selected (1)"))
+  assert.ok(view.frame().includes("Local total") && view.frame().includes("Selected (1)"))
+  assert.ok(view.frame().includes("Selected content"))
   view.key(KeyCodes.TAB)
   await view.until(cursorVisible)
   assert.notEqual(view.screen.renderer.root.findDescendantById("cm-ranges"), originalList)
@@ -697,7 +719,8 @@ test("narrow terminals reveal the wrapped end row across resize and pane remount
       const footer = view.screen.renderer.root.findDescendantById("cm-hotkeys")!
       return cursorVisible() && footer.y + footer.height <= height
     })
-    assert.ok(view.frame().includes("Local text") && view.frame().includes("Selected (1)"))
+    assert.match(view.frame(), /Local total +≈\S+ tokens/)
+    assert.match(view.frame(), /Selected \(1\) +≈\S+ tokens/)
   }
   view.key("return")
   await view.until(() => view.frame().includes("Turn reader · Turn 20"))
@@ -707,6 +730,7 @@ test("narrow terminals reveal the wrapped end row across resize and pane remount
 test("empty conversations show an honest empty state without an invented budget", async (t) => {
   const view = await setup(t, 80, 24, ({ data }) => { data.messages = [] })
   assert.ok(view.frame().includes("No turns to show") && view.frame().includes("No request estimate yet"))
+  assert.ok(view.frame().includes("Breakdown"))
   assert.equal(view.screen.renderer.root.findDescendantById("cm-budget-meter"), undefined)
   view.esc()
   await view.until(() => view.navigations.includes("session"))
@@ -714,9 +738,9 @@ test("empty conversations show an honest empty state without an invented budget"
 
 test("Space ranges use configured pruning and compaction autoapplies without recovery shortcuts", async (t) => {
   const { data, frame, until, type, key, compact } = await setup(t)
-  assert.ok(frame().includes("Local text"))
+  assert.ok(frame().includes("Local total"))
   await type("n")
-  await until(() => /Local text.* chars/.test(frame()))
+  await until(() => /Local total.* chars/.test(frame()))
   await type("n ")
   key(KeyCodes.ARROW_DOWN)
   await type(" ")
@@ -741,7 +765,7 @@ test("compaction configuration combines pruning, forces reasoning for deletion a
   assert.equal(screen.renderer.root.findDescendantById("cm-compaction-config"), undefined)
   await type("  c")
   await until(() => frame().includes("Compaction configuration"))
-  assert.ok(frame().includes("Local text") && frame().includes("Selected (1)"))
+  assert.ok(frame().includes("Local total") && frame().includes("Selected (1)"))
   for (const label of ["Prune reasoning", "Prune tools (large)", "Prune tools (all)", "Prune tools (delete)", "Summarize (detailed)", "Summarize (brief)"]) assert.ok(frame().includes(label))
   key(KeyCodes.HOME)
   await type(" ")
@@ -972,7 +996,7 @@ test("fullscreen summary is read-only until manual edit; save appends a revision
   key("return")
   await until(() => frame().includes("Summary reader"))
   assert.ok(frame().includes("READ-ONLY"))
-  assert.ok(!frame().includes("Local text"))
+  assert.ok(!frame().includes("Local total"))
   await type("m")
   await until(() => frame().includes("Choose compaction model"))
   esc()
@@ -1271,7 +1295,7 @@ test("immediate summary restoration and contextual help keep the content visible
   key("e", { ctrl: true })
   await until(() => readPolicy(data.session).operations.length === 2)
   assert.doesNotMatch(frame(), /Restore preview|confirm restore/)
-  assert.ok(frame().includes("Local text"))
+  assert.ok(frame().includes("Local total"))
   const footer = screen.renderer.root.findDescendantById("cm-hotkeys")!
   assert.ok(footer.y + footer.height <= 32)
 })
@@ -1345,7 +1369,7 @@ test("Enter on an ordinary turn opens user/final response fullscreen and preserv
   key("return")
   await until(() => frame().includes("Turn reader · Turn 3"))
   assert.ok(frame().includes("Question 2") && frame().includes("Answer 2"))
-  assert.ok(!frame().includes("Question 1") && !frame().includes("Local text"))
+  assert.ok(!frame().includes("Question 1") && !frame().includes("Local total"))
   assert.ok(!frame().includes("Visible reasoning") && !frame().includes("HEAD_2") && !frame().includes("echo original input"))
   const rule = screen.renderer.root.findDescendantById("cm-turn-message-rule")!
   assert.ok(frame().split("\n")[rule.y].includes("─".repeat(100)))
@@ -1656,7 +1680,7 @@ test("paused inspector distinguishes provider guard, local count, and inclusive 
   state.pause!.tokens = 670000
   state.pause!.threshold = 600000
   state.pause!.inputLimit = 620000
-  state.pause!.accounting = { tokens: 670000, local: 530000, source: "provider-matched", multiplier: 1.3, added: 0, removed: 0, reported: { messageID: "msg_report", input: 660000, output: 10000 } }
+  state.pause!.accounting = { tokens: 670000, local: 530000, source: "provider-matched", added: 0, removed: 0, reported: { messageID: "msg_report", input: 660000, output: 10000 } }
   const { frame, screen, until, esc, type } = await setup(t, 120, 32, ({ host }) => { host.auto = control })
   await until(() => frame().includes("Provider-based estimate"))
   assert.ok(frame().includes("112%"))
@@ -1677,20 +1701,22 @@ test("paused inspector distinguishes provider guard, local count, and inclusive 
   assert.equal(calls.length, 0)
 })
 
-test("uncalibrated guard is labeled as a padded local fallback, not a provider count", async (t) => {
+test("uncalibrated guard shows the local token count in both overview and details", async (t) => {
   const { state, control } = pausedControl()
-  state.pause!.accounting = { tokens: 130, local: 100, source: "local-fallback", multiplier: 1.3, added: 100, removed: 0 }
+  state.pause!.accounting = { tokens: 100, local: 100, source: "local-fallback", added: 100, removed: 0 }
   const { frame, screen, until, type } = await setup(t, 120, 32, ({ host }) => { host.auto = control })
-  await until(() => frame().includes("Local estimate ×1.3"))
-  assert.ok(!frame().includes("local-fallback"))
+  await until(() => frame().includes("Local estimate"))
+  assert.match(frame(), /≈100 \/ 50 tokens/)
+  assert.doesNotMatch(frame(), /local-fallback|×/)
   await type("v")
   const scroll = screen.renderer.root.findDescendantById("cm-context-scroll") as ScrollBoxRenderable
   await until(() => scroll.scrollHeight > scroll.viewport.height)
   scroll.scrollTo(scroll.scrollHeight)
   await until(() => frame().includes("local-fallback"))
   const details = (screen.renderer.root.findDescendantById("cm-diagnostics") as TextRenderable).plainText
-  assert.ok(details.includes("local fallback ×1.3"))
-  assert.ok(details.includes("not a provider token count"))
+  assert.ok(details.includes("Live guard: ≈100") && details.includes("Guard local: ≈100"))
+  assert.ok(details.includes("No matching provider usage"))
+  assert.doesNotMatch(details, /×|Provider baseline:/)
 })
 
 test("paused exit requires confirmation, blocks over-budget resume, and stays within 80x24", async (t) => {

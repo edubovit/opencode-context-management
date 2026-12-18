@@ -263,7 +263,7 @@ try {
   const dump = JSON.parse(await readFile(await controller.dump(test.hostVersion), "utf8"))
   assert.equal(dump.pluginVersion, VERSION)
   assert.equal(dump.hostVersion, test.hostVersion)
-  assert.equal(dump.schemaVersion, 8)
+  assert.equal(dump.schemaVersion, 9)
   assert.ok(!JSON.stringify(dump.blocks).includes('"previous"'))
   assert.ok(!JSON.stringify(dump.blocks).includes('"pruning"'))
   checks.push("server-owned effective export excludes expansion layers")

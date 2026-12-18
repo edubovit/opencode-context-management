@@ -96,7 +96,7 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
     const value = (key: string) => data.unavailableCategories.includes(key) ? "unavailable" : data.counts[key].toLocaleString()
     return [
       selected ? `SELECTED RANGES (${selectionLabel()})` : "LOCAL CONTEXT",
-      `Total categorized text: ${unit() === "tokens" ? "≈" : ""}${data.total.toLocaleString()} ${unitLabel()}`,
+      `Total categorized content: ${unit() === "tokens" ? "≈" : ""}${data.total.toLocaleString()} ${unitLabel()}`,
       rangeToolStats(status),
       `User: ${value("user")} · Assistant: ${value("assistant")} · Summaries: ${value("summaries")}`,
       `Reasoning: ${value("reasoning")} · Tool inputs: ${value("toolInputs")}`,
@@ -117,7 +117,9 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
     const target = data?.runtime?.model
     const limits = held ?? data?.runtime?.limits
     return [
-      globalStats(), "",
+      globalStats(),
+      ...(unit() === "tokens" && localCounts().counts.reasoning ? ["Local totals use reported usage to estimate retained encrypted reasoning when available."] : []),
+      "",
       ...(selectionStats() ? [selectionStats(), ""] : []),
       `Session: ${data?.session.id ?? "?"} · revision ${data?.policy.revision ?? "?"}`,
       ...(readOnly ? [
@@ -136,8 +138,8 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
       ...(reading ? [`${budget().label}: ≈${reading.tokens.toLocaleString()}`,
         `Source: ${reading.source}`, `Guard local: ≈${reading.local.toLocaleString()}`,
         ...(budget().note ? [budget().note] : []),
-        ...(reading.reported ? ["Provider baseline:", `Input+cache: ${reading.reported.input.toLocaleString()}`, `Output+reasoning: ${reading.reported.output.toLocaleString()}`, "Removed local text is not exact provider savings."]
-          : [`No matching usage; local fallback ×${reading.multiplier}.`, "This is not a provider token count."])] : []),
+        ...(reading.reported ? ["Provider baseline:", `Input+cache: ${reading.reported.input.toLocaleString()}`, `Output+reasoning: ${reading.reported.output.toLocaleString()}`, "Provider savings can differ from local token reductions."]
+          : ["No matching provider usage. The guard uses the local estimate."])] : []),
       `Historical usage is not a recount. Large = eligible under current rules; file previews are separate.${readOnly ? "" : " Ctrl+E restores one layer."}`,
     ].join("\n")
   }

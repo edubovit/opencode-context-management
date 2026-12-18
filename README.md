@@ -40,7 +40,7 @@ Install from source with OpenCode **>=2.4.3 <3**, Node.js **22+** and npm. There
 
 **Updating:** Upgrade OpenCode first. Configuration and plugin changes can reload live. Update dependencies between sessions, then restart the service and reconnect the terminal so plugin versions match. For [development](docs/contributing/README.md), keep the live installation in a separate frozen clone.
 
-Version 4.10 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. New summaries and edits use a neutral introduction, without implying user approval. Back up before upgrading: older plugin versions cannot read format 15.
+Version 4.11 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. The request accounting cache is rebuilt automatically. Back up before upgrading: older versions may be unable to read the new cache or ledger. Older configurations may still contain `autocompaction.estimateMultiplier`; valid values are accepted and ignored. Use `headroom` to set the safety margin.
 
 ## Select and reduce context
 
@@ -124,7 +124,7 @@ Isolation persists across summary modes, reviews and retries. Other actions clea
 
 The screen shows ready/total, status and elapsed time. **Revising: too large / too small** means the complete replacement fell outside the soft 2×–20× reduction guide. The same helper gets one chance to check the draft against the selected evidence, correct omissions and tighten or expand the text. A draft inside the band gets no second pass. Manual summaries need not save tokens.
 
-**≈** estimates generated output and reasoning with the helper's tokenizer or fallback, including reviews but excluding input. Ready counts measure only the accepted draft. Estimates can change as fragments join. Buffered output, hidden reasoning or missing updates need not mean a stalled job. Counts are neither billing totals nor time estimates.
+**≈** estimates generated output and reasoning, including reviews and excluding input. Ready counts measure only the accepted draft. Estimates can change as fragments join or a completed response supplies a reasoning count. Buffered output, hidden reasoning or missing updates need not mean a stalled job. Counts are neither billing totals nor time estimates.
 
 Helpers reject empty, failed, cancelled, blocked or incomplete responses, including truncated output followed by a successful continuation. Extra user or synthetic input before result collection also invalidates the response.
 
@@ -187,13 +187,17 @@ Last resort allows up to **four rounds and 64 requests**. It applies only a comp
 
 ### Read the guard
 
-Overview separates local text totals from the historical **Last request guard** or paused **Live guard**. The meter compares the forecast with the cleanup threshold, not the full window. Missing or incompatible samples may leave it blank. **Details** shows the model, tokenizer and estimate source:
+Overview separates the **Local total** from the historical **Last request guard** or paused **Live guard**. The meter compares the forecast with the cleanup threshold. Missing or incompatible samples may leave it blank. **Details** shows the model, tokenizer and estimate source:
 
-- `provider-matched`: captured request paired with its provider usage report.
-- `provider-unpaired`: conservative reconstruction from usage without a matching capture.
-- `local-fallback`: no compatible report; local estimate × `estimateMultiplier`.
+- `provider-matched`: the provider measured a known request. The guard starts with that input and reply, including caching and reasoning, then adjusts for additions and removals. The forecast can be below the local total.
+- `provider-unpaired`: a compatible report is available without a matching capture. The guard reconstructs the earlier request and keeps the larger of the adjusted forecast and the current local estimate.
+- `local-fallback`: no compatible report. The guard uses the local estimate directly.
 
-Cleanup and Resume use the same forecast. With a provider report, the guard scales additions by the larger of `estimateMultiplier` and the observed provider/local ratio. It subtracts only unscaled local estimates for removals, preserving unexplained overhead. Host, agent, tokenizer, model, effort, limits, capability, route or provider account changes can invalidate samples. After switching accounts during a pause, abort and start a fresh request. Forks and committed reverts establish fresh measurements.
+Cleanup and Resume use the same forecast. New input, including tool results, adds its estimated token count. A removal can save at most its local count and its share of measured usage. The default **30,000-token headroom** provides a safety margin. A provider can still reject a request.
+
+For retained encrypted reasoning, token estimates use the response's reported reasoning count once, with visible reasoning text as a minimum. Character counts use visible text alone. The provider may [drop earlier reasoning after a prefix change](https://developers.openai.com/api/docs/guides/preserved-reasoning). Generated tokens can therefore overstate what a future request will use. Last-resort cleanup protects the configured tail of visible content and attachments even if the provider drops encrypted reasoning.
+
+On supported routes, switching only reasoning effort (for example `max` → `medium`) can keep the previous measurement when OpenCode appends a matching effort update. This avoids unnecessary cleanup; provider cache hits remain up to the provider. Other changes to the host, agent, tokenizer, model, limits, settings, route or account can invalidate samples. Changing effort or account **during a pause** still invalidates Resume. Forks and committed reverts establish fresh measurements.
 
 The guard estimates images and PDFs with fixed allowances and inline audio/video by payload size. Text, JSON and errors count as text. OpenCode may filter media or retry without older attachments after the check. Leave headroom for unknown overhead.
 
@@ -242,7 +246,6 @@ Numeric values and the fallback encoding are defaults. Replace the sample path. 
         "ui": { "maxLinesPerTurn": 4 },
         "autocompaction": {
           "headroom": 30000,
-          "estimateMultiplier": 1.3,
           "lastResortKeepTokens": 20000,
           "minRangeTokens": 10000,
           "splitThresholdTokens": 100000,
@@ -272,7 +275,6 @@ Numeric values and the fallback encoding are defaults. Replace the sample path. 
 | --- | --- | --- |
 | `ui.maxLinesPerTurn` | `4` | Integer ≥ 3. Display lines per row, including heading, status and preview. |
 | `autocompaction.headroom` | `30000` | Integer ≥ 0 and below input capacity. More reserved tokens start cleanup earlier. |
-| `autocompaction.estimateMultiplier` | `1.3` | Number ≥ 1. Fallback and growth multiplier for main requests and automatic helpers. `1` keeps the guard active. |
 | `autocompaction.lastResortKeepTokens` | `20000` | Integer ≥ 0. Newest tokens to retain; whole messages may retain more. `0` exempts no tail but keeps safety checks. |
 | `autocompaction.minRangeTokens` | `10000` | Integer ≥ 0. Only ordinary `AUTO_PER_TURN` ranges must exceed this size. `0` selects the first positive range. |
 | `autocompaction.splitThresholdTokens` | `100000` | Positive integer ≥ `subturns.minSplitTokens`. Only larger turns qualify for automatic splitting. |

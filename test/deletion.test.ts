@@ -93,7 +93,7 @@ test("deleted content stays absent from helpers, counts, previews and effective 
   for (const text of [prompt, JSON.stringify(exported.blocks), exported.text, rangePreview(blocks[0], f.policy)]) {
     assert.doesNotMatch(text, /QUESTION_0|HEAD_0|REASON_0|ANSWER_0|"previous"|"pruning"/)
   }
-  assert.equal(exported.schemaVersion, 8)
+  assert.equal(exported.schemaVersion, 9)
   const request = f.request()
   f.save({ ...operation("brief", blocks), summary: "VISIBLE_ONLY" })
   f.save(operation("expand", f.blocks()))

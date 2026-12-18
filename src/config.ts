@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ENCODINGS } from "./tokens.ts"
 
-export const VERSION = "4.10.0"
+export const VERSION = "4.11.0"
 export const KEY = "opencode_context_manager"
 export const AGENT = "context-manager-summarizer"
 export const EDIT_AGENT = "context-manager-editor"
@@ -11,12 +11,12 @@ const name = z.string().refine(value => value.trim().length > 0, "must be a none
 const schema = z.strictObject({
   autocompaction: z.strictObject({
     headroom: integer(0).default(30000),
-    estimateMultiplier: z.number().min(1).default(1.3),
+    estimateMultiplier: z.number().min(1).optional(), // Validate legacy options, then drop this field.
     lastResortKeepTokens: integer(0).default(20000),
     minRangeTokens: integer(0).default(10000),
     splitThresholdTokens: integer(1).default(100000),
     maxSubturnTokens: integer(1).default(50000),
-  }).prefault({}),
+  }).prefault({}).transform(({ estimateMultiplier: _legacy, ...options }) => options),
   subturns: z.strictObject({
     minTokens: integer(1).default(10000),
     minSplitTokens: integer(1).default(50000),

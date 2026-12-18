@@ -267,7 +267,7 @@ test("snapshot 8 exports subturn identity but never hidden merged restoration co
   const f = fixture()
   f.partition()
   const split = snapshot(f.session.id, "2.2.5", f.blocks(), f.policy)
-  assert.equal(split.schemaVersion, 8)
+  assert.equal(split.schemaVersion, 9)
   assert.deepEqual(split.blocks.map(block => block.subturn), f.blocks().map(block => block.subturn))
   assert.equal(split.historyHash, historyHash(f.raw))
   f.save({ ...operation("tool-delete", [f.blocks()[0]]), pruneReason: true })

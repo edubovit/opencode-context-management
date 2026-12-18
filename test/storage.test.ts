@@ -5,6 +5,20 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { Storage } from "../src/storage.ts"
 
+test("legacy forecasts are retired without losing the capture or rewriting its file", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "cm-capture-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const store = new Storage(directory, directory)
+  const budget = { tokens: 130, local: 100, source: "local-fallback" as const, multiplier: 1.3, added: 100, removed: 0 }
+  const capture = { sessionID: "ses_old", time: 1, system: ["instructions"], warnings: [], budget }
+  const file = await store.saveCapture(capture)
+  const observed = await store.capture(capture.sessionID)
+  assert.equal(observed?.budget, undefined)
+  assert.deepEqual(observed?.system, capture.system)
+  assert.match(observed!.warnings[0], /older accounting/)
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), capture)
+})
+
 test("a failed artifact rename removes its temporary file and preserves existing artifacts", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "cm-artifacts-"))
   t.after(() => rm(directory, { recursive: true, force: true }))

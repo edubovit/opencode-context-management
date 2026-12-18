@@ -227,7 +227,7 @@ try {
       await seen(/Ready\./)
       await seen(/USER/)
       tui.keys("\x1b")
-      await test.until(async () => !(await tui.text()).includes("Local text"), "exit inspector")
+      await test.until(async () => !(await tui.text()).includes("Local total"), "exit inspector")
       observations.push({ label: "actual-tui-revert-8", draft: true, retained: 7, continued: true, inspector: true })
     } finally { assert.equal(await tui.close(), 0) }
   }

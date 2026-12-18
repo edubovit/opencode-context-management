@@ -1,4 +1,5 @@
 import type { Envelope } from "./model.ts"
+import { extraReasoning } from "./reasoning.ts"
 import { tokenCount, type TokenBasis } from "./tokens.ts"
 
 export type SummaryProgress = { output: number; reasoning: number; requests: number }
@@ -16,12 +17,13 @@ export function updateProgress(parts: ProgressParts, messageID: string, type: Ki
 
 export function summaryProgress(messages: readonly Envelope[], basis: TokenBasis | ((message: Envelope) => TokenBasis), live?: ReadonlyMap<string, ProgressPart>): SummaryProgress {
   const parts = new Map(live)
-  let requests = 0
+  let requests = 0, reasoning = 0
   for (const message of messages) {
     if (message.info.role === "user") requests++
     else {
       const ordinals = { text: 0, reasoning: 0 }
       const tokenizer = typeof basis === "function" ? basis(message) : basis
+      if (message.info.time.completed !== undefined) reasoning += extraReasoning(message, message.parts, tokenizer)
       for (const part of message.parts) {
         if (part.type !== "text" && part.type !== "reasoning") continue
         const key = partKey(message.info.id, part.type, ordinals[part.type]++)
@@ -30,7 +32,7 @@ export function summaryProgress(messages: readonly Envelope[], basis: TokenBasis
       }
     }
   }
-  let output = 0, reasoning = 0
+  let output = 0
   for (const part of parts.values()) {
     const count = tokenCount(part.text, part.tokenizer.encoding, part.tokenizer.library)
     if (part.type === "text") output += count

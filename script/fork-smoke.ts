@@ -235,7 +235,7 @@ try {
       assert.equal((await parent.load()).blocks[0].kind, "compact")
       await seen(/Selected context layers restored/)
       tui.keys("\x1b")
-      await test.until(async () => !(await tui.text()).includes("Local text"), "leave fork inspector")
+      await test.until(async () => !(await tui.text()).includes("Local total"), "leave fork inspector")
       checks.push("real ConPTY /fork, inspector and Ctrl+E restore work independently of the original session")
     } finally { assert.equal(await tui.close(), 0) }
   }

@@ -27,7 +27,7 @@ function open(test: Fixture, controller: Controller, executable: string, name: s
     await keys("/context-manager")
     await test.until(async () => /\/context-manager\s+Context manager/.test(await child.text()), `${name}: slash command registration`)
     await keys("\r")
-    await seen("Local text")
+    await seen("Local total")
     await seen("Ready.")
     return session.title
   }
@@ -110,7 +110,7 @@ export async function verifySubturnControls(test: Fixture, controller: Controlle
     await verifyNextWire()
     await ui.keys("\x1b")
     await ui.seen(title)
-    await test.until(async () => !(await ui.child.text()).includes("Local text"), "ConPTY returned to original session")
+    await test.until(async () => !(await ui.child.text()).includes("Local total"), "ConPTY returned to original session")
     completed = true
     return { requested: 10, actual: split.blocks.length, revisions: [before.policy.revision, split.policy.revision, merged.policy.revision] }
   } finally {
@@ -126,7 +126,7 @@ export async function watchFallbackToast(test: Fixture, controller: Controller, 
     title = await ui.inspector()
     await ui.keys("\x1b")
     await ui.seen(title)
-    await test.until(async () => !(await ui.child.text()).includes("Local text"), "warning observer returned to the original session")
+    await test.until(async () => !(await ui.child.text()).includes("Local total"), "warning observer returned to the original session")
     await ui.capture("before")
   } catch (error) {
     await ui.child.close()
@@ -139,7 +139,7 @@ export async function watchFallbackToast(test: Fixture, controller: Controller, 
       if (screen.includes("Last-resort context cleanup")) {
         await writeFile(path.join(test.root, "subturn-warning-tui-pending.screen.txt"), screen)
         assert.ok(screen.includes(title), "The warning must leave the original session visible")
-        assert.ok(!screen.includes("Local text") && !screen.includes("Conversation · tokens"), "An AUTO warning must not steal navigation into the inspector")
+        assert.ok(!screen.includes("Local total") && !screen.includes("Conversation · tokens"), "An AUTO warning must not steal navigation into the inspector")
         assert.match(screen, /Normal automatic cleanup/)
         const state = await controller.host.auto!.state(controller.sessionID)
         assert.equal(state.pause?.phase, "auto", "The actual toast must be visible while AUTO is still pending")

@@ -64,6 +64,22 @@ test("last-resort tail counts visible media but cannot satisfy the tail with a h
   assert.ok(contentTokens(tail) >= 1500)
 })
 
+test("the exempt tail protects visible work even when prefix replacement invalidates encrypted reasoning", () => {
+  const raw = messages()
+  const last = raw.at(-1)!
+  const reasoning = last.parts.find(part => part.type === "reasoning")
+  assert.ok(last.info.role === "assistant" && reasoning)
+  reasoning.text = ""
+  reasoning.metadata = { reasoningEncryptedContent: "opaque" }
+  const keep = contentTokens([last]) + 500
+  last.info.tokens.reasoning = 500
+  const tail = () => blockMessages(lastResortRange(turns(raw), keep, FALLBACK_BASIS).tail)
+  assert.equal(contentTokens([last]), keep)
+  assert.ok(tail().length > 1)
+  last.info.omittedPartIDs = [reasoning.id]
+  assert.ok(tail().length > 1)
+})
+
 test("last resort accepts a verified subturn after the original prompt subturn is deleted", () => {
   const source = messages("ses_test", 6)
   const raw = [source[0], ...source.filter(message => message.info.role === "assistant")]
@@ -195,7 +211,22 @@ test("chunking preserves all Unicode text; bounded last-resort jobs are separate
   assert.match(final, /continuation summary/)
   assert.match(source(final).text, /^\[Chronological chunk 1\/\d+\]\nA useful detailed summary\./)
   assert.doesNotMatch(final, /HEAD_0/)
-  assert.ok(data.prompts.every(prompt => inputEstimate(prompt) * config.autocompaction.estimateMultiplier <= data.model.limit.input!))
+  assert.ok(data.prompts.every(prompt => inputEstimate(prompt) <= data.model.limit.input!))
+  await worker.dispose()
+})
+
+test("last-resort input capacity admits exactly 256 tokens after prompt overhead and the 1024-token reserve", async () => {
+  const { data, host } = fixtureHost()
+  const input = lastResortPromptOverhead(inputEstimate, 4, 64) + 1024 + 256
+  data.model.limit = { context: input + 1000, input: input - 1, output: 1000 }
+  const worker = new LastResort(host, data.session.id, settings())
+  const summarize = () => worker.summarize(turns([data.messages[0]]), { providerID: "test", modelID: "model" })
+  await assert.rejects(summarize(), /insufficient input capacity/)
+  assert.equal(data.jobs, 0)
+  data.model.limit.input = input
+  assert.ok(await summarize())
+  assert.equal(data.jobs, 1)
+  assert.ok(inputEstimate(data.prompts[0]) <= input)
   await worker.dispose()
 })
 
@@ -221,7 +252,7 @@ test("split merges keep summary fragments in order and stop after four rounds", 
   part.text = " raw".repeat(1900)
   const replies = [850, 750, 650, 550].map(size => [" first".repeat(size), " second".repeat(size)])
   data.responses = replies.flat()
-  const worker = new LastResort(host, data.session.id, settings({ autocompaction: { estimateMultiplier: 1 } }))
+  const worker = new LastResort(host, data.session.id, settings())
   await assert.rejects(worker.summarize(turns([first]), { providerID: "test", modelID: "model" }), /four merge rounds/)
   assert.equal(data.jobs, 8)
   assert.equal(data.removed.length, data.jobs)
@@ -264,7 +295,7 @@ test("last resort rejects an oversized round before starting helpers and permits
   // Keep the 63-chunk boundary independent of the shared system and phase wording.
   const input = lastResortPromptOverhead(inputEstimate, 4, 64) + 1024 + 1040
   data.model.limit = { context: input + 1000, input, output: 1000 }
-  const worker = new LastResort(host, data.session.id, settings({ autocompaction: { estimateMultiplier: 1 } }))
+  const worker = new LastResort(host, data.session.id, settings())
   const choice = { providerID: "test", modelID: "model" }
   const first = data.messages[0]
   const part = first.parts[0]

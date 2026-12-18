@@ -66,14 +66,14 @@ test("text, JSON, errors and tool inputs still count base64 that is actually ser
 })
 
 test("a new screenshot after a 27k provider report does not manufacture a million-token overload", () => {
-  const state: BudgetState = { version: 2, scope: "fixture", anchor: { reportID: "msg_report", prefix: { length: 0, hash: "" }, policy: "original", input: 26959, output: 53, inputLocal: 29799, matched: true, units: [{ key: "earlier", tokens: 29840 }] } }
+  const state: BudgetState = { version: 3, scope: "fixture", anchor: { reportID: "msg_report", prefix: { length: 0, hash: "" }, policy: "original", input: 26959, output: 53, matched: true, inputUnitCount: 1, units: [{ key: "earlier", tokens: 29840 }] } }
   const image = measure(result({ type: "content", value: [{ type: "text", text: "Screenshot attached." }, syntheticImage] }))
-  const reading = estimateBudget([...state.anchor!.units, image], state, 1.3)
+  const reading = estimateBudget([...state.anchor!.units, image], state)
   assert.ok(reading.tokens < 35000, JSON.stringify(reading))
-  assert.ok(reading.tokens >= 27012)
+  assert.equal(reading.tokens, 27012 + image.tokens)
   assert.equal(reading.added, image.tokens)
-  const sampled: BudgetState = { ...state, anchor: { ...state.anchor!, input: 32000, output: 53, units: [...state.anchor!.units, image], inputLocal: 29840 + image.tokens } }
-  const removed = estimateBudget(state.anchor!.units, sampled, 1.3)
+  const sampled: BudgetState = { ...state, anchor: { ...state.anchor!, input: 32000, output: 53, inputUnitCount: 2, units: [...state.anchor!.units, image] } }
+  const removed = estimateBudget(state.anchor!.units, sampled)
   assert.equal(removed.removed, image.tokens)
   assert.ok(removed.tokens > 30000, "Removing an image cannot invent credit for its encoded bytes")
 })

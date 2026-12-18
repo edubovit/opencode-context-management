@@ -14,7 +14,9 @@ export function lastResortRange(blocks: Block[], keep: number, basis: TokenBasis
   let tokens = 0
   while (cut > 0 && tokens < keep) {
     const unit = units[--cut]
-    tokens += contentTokens(unit.messages, basis)
+    // Replacing a prefix can itself invalidate encrypted reasoning. It must
+    // never reduce how much recent visible work the exempt tail protects.
+    tokens += contentTokens(unit.messages, basis, "visible-tokens")
     for (const message of unit.messages) for (const part of visibleParts(message)) {
       const files = part.type === "file" ? [part] : part.type === "tool" && (part.state.status === "completed" || part.state.status === "error") ? part.state.attachments ?? [] : []
       for (const file of files) tokens += mediaTokens(file.mime, file.url)
@@ -43,7 +45,7 @@ export class LastResort {
     this.check()
     if (!model) throw new Error("Last-resort summary model is unavailable")
     const basis = tokenBasis(choice, model, this.config.tokenizer)
-    const capacity = Math.floor(inputBudget(model, 0).inputLimit / this.config.autocompaction.estimateMultiplier)
+    const capacity = Math.floor(inputBudget(model, 0).inputLimit)
     const estimate = (prompt: string) => inputEstimate(prompt, basis)
     const room = capacity - lastResortPromptOverhead(estimate, roundLimit, requestLimit) - 1024
     if (room < 256) throw new Error("Last-resort summarizer has insufficient input capacity")

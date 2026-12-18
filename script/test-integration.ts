@@ -10,7 +10,7 @@ if (!executable || !path.isAbsolute(executable) || process.argv.length !== 3)
 // Each suite owns a foreground host, provider, and sometimes a real terminal.
 // Run them sequentially so slower machines don't race another suite's startup.
 const suites = [
-  "host", "usage", "routed-model", "nested-tool", "subagent", "takeback", "fork", "revert",
+  "host", "usage", "effort", "routed-model", "nested-tool", "subagent", "takeback", "fork", "revert",
   "observation", "shell-summary", "continuation", "auto-range", "subturn", "helper-idle", "helper-model", "session-input",
 ]
 for (const name of suites) {
