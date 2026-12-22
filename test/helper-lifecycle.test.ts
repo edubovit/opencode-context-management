@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { pluginHost } from "../src/host.ts"
+import { helperResponse, requireHelperInput } from "../src/host-response.ts"
+import { nativeFixture } from "./native-fixtures.ts"
 import { rpcCall as call, serverFixture } from "./server-fixture.ts"
 import { deferred } from "./async.ts"
 import { mockContext } from "./host-mock.ts"
@@ -8,6 +10,41 @@ import { mockContext } from "./host-mock.ts"
 const sessionID = "ses_native"
 const model = { providerID: "fixture", modelID: "model" }
 const revert = { messageID: "msg_undo" }
+
+test("the helper's admitted input must survive projection, and a pending retry is never a completed draft", () => {
+  const { native, canonical } = nativeFixture()
+  const user = native[0]
+  const retry = {
+    ...native.find(m => m.type === "assistant")!, finish: undefined, time: { created: 4 }, content: [],
+    retry: { at: 5, attempt: 1, error: { type: "provider.rate-limit" as const, message: "Later", status: 429 } },
+  }
+  const history = [user, retry]
+  requireHelperInput(history, [canonical[0]], user.id)
+  assert.throws(() => helperResponse(history, user.id, "succeeded"), /unfinished/)
+  assert.throws(() => requireHelperInput([user, retry, retry], canonical, user.id), /unfinished/)
+  assert.throws(() => requireHelperInput([user, { ...retry, retry: undefined }], canonical, user.id), /unfinished/)
+  for (const outgoing of [[], [canonical[0], canonical[0]], canonical.slice(1)])
+    assert.throws(() => requireHelperInput([user], outgoing, user.id), /missing or ambiguous/)
+})
+
+for (const trigger of ["auto", "manual"] as const) test(`${trigger} helper Stop during dispatch revokes the active request`, async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const id = await adapter.host.createJob("summary", sessionID, trigger)
+  const entered = deferred(), release = deferred()
+  const prompt = mock.context.session.prompt
+  mock.context.session.prompt = async input => {
+    await adapter.dispatchHelper(id, async () => { entered.resolve(); await release.promise })
+    return prompt(input)
+  }
+  const generation = assert.rejects(adapter.host.generate(id, model, "Cancelled"), /cancelled before dispatch/)
+  await entered.promise
+  await adapter.host.abort(id)
+  release.resolve()
+  await generation
+  assert.deepEqual(mock.state.prompts, [])
+})
 
 for (const purpose of ["summary", "edit"] as const) test(`${purpose} helpers become usable only after archiving without a model`, async t => {
   const mock = mockContext()
@@ -178,7 +215,7 @@ test("a late budget veto belongs to the pending generation and cannot poison the
   const context = mock.context.session.context
   mock.context.session.context = async input => {
     const snapshot = await context(input)
-    adapter.budgetFailure(id, "Over the helper budget")
+    await assert.rejects(adapter.dispatchHelper(id, async () => { throw new Error("Over the helper budget") }))
     return snapshot
   }
   await assert.rejects(adapter.host.generate(id, model, "First"), /Over the helper budget/)

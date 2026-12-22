@@ -29,7 +29,7 @@ type Gate = {
   sessionID: string
   readonly fingerprint: string
   basis: TokenBasis
-  inheritedModel: ModelChoice
+  helperModel?: ModelChoice
   protection: Protection
   pause: Omit<Pause, "userID" | "protectedIDs">
   estimate?: RequestBudget["estimate"]
@@ -217,7 +217,8 @@ export class Autocompaction implements AutoControl {
       void waiting.catch(() => {})
       const selectedStrategy = strategy(session)
       gate = {
-        sessionID, active: true, resolve, reject, basis, protection, inheritedModel: choice,
+        sessionID, active: true, resolve, reject, basis, protection,
+        helperModel: summaryModel(choice, this.config.summarizer, model),
         fingerprint, estimate: input?.estimate, valid: input?.valid,
         pause: {
           id: randomUUID(), tokenizer: basis,
@@ -242,8 +243,7 @@ export class Autocompaction implements AutoControl {
 
   private start(gate: Gate, mode: AutoMode, choice?: ModelChoice) {
     this.requireGate(gate)
-    const model = choice ?? summaryModel(gate.inheritedModel, this.config.summarizer)
-    void this.automatic(gate, mode, model).catch((error) => {
+    void this.automatic(gate, mode, choice ?? gate.helperModel).catch((error) => {
       if (!gate.active) return
       gate.active = false
       gate.reject(new Error(`Automatic context reduction failed: ${error instanceof Error ? error.message : String(error)}`))

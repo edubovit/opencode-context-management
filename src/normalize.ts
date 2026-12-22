@@ -1,6 +1,7 @@
 import type { ModelInfo, SessionInfo, SessionMessageInfo, ToolContent } from "@opencode/client"
 import { hash } from "./fingerprint.ts"
-import { isPersistentReminder, isTaskInput } from "./history.ts"
+import { isPersistentReminder, isTaskInput, savedContextIDs } from "./history.ts"
+import type { Policy } from "./ledger.ts"
 import type { Envelope, FilePart, Model, Part, Session, ToolPart, Usage } from "./model.ts"
 
 const zero = (): Usage => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
@@ -74,16 +75,20 @@ export function modelView(value: ModelInfo): Model {
     modelID: value.modelID, package: value.package, ...(value.canonical ? { canonical: value.canonical } : {}),
     limit: { context: value.limit.context, output: value.limit.output, ...(value.limit.input ? { input: value.limit.input } : {}) },
     variants: value.variants.map(({ id }) => ({ id })),
+    // Keep the mode discriminator, never variant settings, headers or body.
+    ...(value.variants.some(v => v.id === "persistent" && v.settings?.reasoningEffort === "disabled") ? { persistentVariant: true } : {}),
     ...(value.experimental?.defaultVariant ? { defaultVariant: value.experimental.defaultVariant } : {}),
   }
 }
 
-export function transcriptView(session: SessionInfo, messages: readonly SessionMessageInfo[], target = session.model): Envelope[] {
+export function transcriptView(session: SessionInfo, messages: readonly SessionMessageInfo[], target = session.model, layout?: Pick<Policy, "sources">): Envelope[] {
+  let saved: Set<string> | undefined
+  const legacy = (id: string) => (saved ??= savedContextIDs(session, layout)).has(id)
   return messages.map((message) => {
     const base = { id: message.id, sessionID: session.id, agent: session.agent ?? "build", kind: message.type, sourceHash: hash(sourceMessage(message)), time: { created: message.time.created } }
     const model = session.model ?? { providerID: "", id: "" }
     const partBase = (index: string | number) => ({ id: `${message.id}:${index}`, messageID: message.id, sessionID: session.id })
-    if (isTaskInput(message)) return {
+    if (isTaskInput(message) && !(message.type === "synthetic" && message.metadata.source === "goal" && legacy(message.id))) return {
       info: { ...base, role: "user" as const, model: { providerID: model.providerID, modelID: model.id, variant: model.variant ?? undefined } },
       parts: message.type === "synthetic" ? [{ ...partBase("text"), type: "text" as const, text: message.text }] : [
         ...(message.text ? [{ ...partBase("text"), type: "text" as const, text: message.text }] : []),
@@ -137,7 +142,10 @@ export function transcriptView(session: SessionInfo, messages: readonly SessionM
       : message.type === "shell" ? `[Shell ${message.command}]\n${message.output?.output ?? ""}`
       : message.type === "compaction" ? (message.status === "completed" ? `${message.summary}\n${typeof message.metadata?.recent === "string" ? message.metadata.recent : ""}` : `[Native compaction ${message.status}]`)
       : `[${message.type}]`
-    const kind = isPersistentReminder(message) ? "system" : message.type
+    // The host sends no checkpoint for a failed /compact. Keep its source
+    // fingerprint for concurrency checks without locking the previous turn.
+    const control = message.type === "compaction" && message.status === "failed" && !legacy(message.id)
+    const kind = control || isPersistentReminder(message) ? "system" : message.type
     return {
       info: { ...base, kind, role: "assistant" as const, providerID: model.providerID, modelID: model.id, cost: 0, tokens: zero(), ...(message.type === "shell" ? { shell: { settled: message.status !== "running" && message.time.completed !== undefined, background: message.metadata?.background === true } } : {}) },
       parts: [{ ...partBase("context"), type: "context" as const, category: kind === "skill" || kind === "shell" || kind === "synthetic" ? kind : "system" as const, text }],

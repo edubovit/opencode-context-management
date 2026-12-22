@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process"
 import path from "node:path"
 import { isSessionNotFoundError } from "@opencode/client"
 import type { fixture } from "./host-fixture.ts"
+import { atLeast26 } from "../src/host-version.ts"
 import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
 import { KEY, settings } from "../src/config.ts"
@@ -148,11 +149,18 @@ export async function verifyRevertEdges(test: Awaited<ReturnType<typeof fixture>
   await assert.rejects(applySummary(draft, proposal), /Undo is pending.*\/redo/)
   await test.client.session.revert.clear({ sessionID: draft.sessionID })
   await test.client.experimental.session.wait({ sessionID: draft.sessionID })
+  const quietRedo = atLeast26(test.hostVersion, 5)
+  if (quietRedo) {
+    // Redo no longer appends an idle marker when nothing needs a wake.
+    assert.deepEqual(await native(draft.sessionID), ownerHistory)
+    await draft.checkSnapshot(proposal)
+    await send(draft.sessionID, "CHANGE_AFTER_QUIET_REDO")
+  }
   await assert.rejects(applySummary(draft, proposal), /changed/i)
   await draft.discard()
   await assert.rejects(info(proposal.jobID), isSessionNotFoundError)
-  assert.equal(requests(draft.sessionID).length, ownerRequests)
-  observations.push({ label: "stale-helper", stagedApplyRejected: true, staleApplyRejectedAfterRedo: true })
+  assert.equal(requests(draft.sessionID).length, ownerRequests + Number(quietRedo))
+  observations.push({ label: "stale-helper", stagedApplyRejected: true, quietRedo, staleApplyRejectedAfterChange: true })
 
   const busy = await make("busy")
   await send(busy.sessionID, "BUSY_OLD")

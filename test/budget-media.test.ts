@@ -31,6 +31,28 @@ test("mixed tool content counts every text part and image/PDF without tokenizing
   assert.equal(measure(result({ type: "content", value: [] })).tokens, 0)
 })
 
+test("hoisted tool media labels add text without invalidating the measured attachment", () => {
+  const name = "evidence/检查 1.png"
+  const named = { ...syntheticImage, name }
+  const labeled = budgetUnits([result({ type: "content", value: [named] })], [], {}, FALLBACK_BASIS)
+  const media = labeled.at(-1)!
+  assert.equal(media.tokens, 1500)
+  const prior = [...labeled.slice(0, 2), media]
+  const state: BudgetState = { version: 3, scope: "fixture", anchor: {
+    reportID: "previous", prefix: { length: 1, hash: "" }, policy: "original", input: 4000, output: 100,
+    matched: true, inputUnitCount: prior.length, units: prior,
+  } }
+  const reading = estimateBudget(labeled, state)
+  assert.equal(reading.removed, 0)
+  assert.equal(reading.added, tokenCount(name))
+  assert.equal(reading.tokens, 4100 + tokenCount(name))
+  assert.doesNotMatch(JSON.stringify(labeled), /evidence|data:image/)
+  for (const mime of ["audio/wav", "video/mp4", "application/pdf"]) {
+    const units = budgetUnits([result({ type: "content", value: [{ ...named, mime, uri: "file:local" }] })], [], {}, FALLBACK_BASIS)
+    assert.equal(units.length, mime === "application/pdf" ? 3 : 4)
+  }
+})
+
 test("inline audio and video use payload size for direct media and tool results, independent of URI headers", () => {
   const file = (mime: string, data: string) => result({ type: "content", value: [{ type: "file", mime, uri: `data:${mime};base64,${data}` }] })
   const direct = (media: Media.Asset) => Message.user([MediaPart.make(media)])

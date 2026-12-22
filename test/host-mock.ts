@@ -32,9 +32,8 @@ export function mockContext() {
         return structuredClone(value)
       },
       switchModel: async ({ sessionID, model }: { sessionID: string; model: NonNullable<SessionInfo["model"]> }) => { await state.switchWait; sessions.get(sessionID)!.model = model },
-      prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => {
+      prompt: async ({ sessionID, id, text }: { sessionID: string; id: string; text: string }) => {
         state.prompts.push(text)
-        const id = `msg_prompt${state.prompts.length}`
         const value = sessions.get(sessionID)!
         messages.get(sessionID)!.push({ id, type: "user", text, time: { created: 1 } }, {
           id: `msg_answer${state.prompts.length}`, type: "assistant", agent: value.agent!, model: value.model!, time: { created: 2, completed: 3 },

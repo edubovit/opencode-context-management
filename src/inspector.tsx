@@ -241,7 +241,7 @@ export function Inspector(props: {
     t: () => openPicker("effort"),
   }
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(api) || dialog() || reader()) return
+    if (inputBlocked(api, key) || dialog() || reader()) return
     if (help()) {
       if (key.name === "escape" || key.name === "?") { key.preventDefault(); setHelp(false) }
       return

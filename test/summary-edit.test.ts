@@ -83,6 +83,28 @@ test("failed edits keep the last proposed result; closing discards it without ch
   assert.equal(data.removed.length, 2)
 })
 
+test("retry after cancellation starts a fresh dialogue with the last usable proposal", async t => {
+  const { data, editor, choice, host } = await setup(t)
+  data.responses = ["KEEP_DRAFT"]
+  await editor.request("First request", choice)
+  const first = data.calls.at(-1)!.sessionID
+  const started = deferred(), release = deferred()
+  const generate = host.generate
+  host.generate = async () => { started.resolve(); await release.promise; return "LATE_REPLY" }
+  const rejected = assert.rejects(editor.request("STALE_INSTRUCTION", choice), /cancelled/)
+  await started.promise
+  await editor.cancel()
+  release.resolve()
+  await rejected
+  host.generate = generate
+  await editor.request("Fresh request", choice)
+  const last = data.calls.at(-1)!
+  assert.ok(data.removed.includes(first))
+  assert.notEqual(last.sessionID, first)
+  assert.match(last.text, /KEEP_DRAFT/)
+  assert.doesNotMatch(last.text, /STALE_INSTRUCTION|LATE_REPLY/)
+})
+
 test("closing a pending summary edit discards late output and deletes only its helper", async (t) => {
   const { data, host, controller, editor, id, choice } = await setup(t)
   let release!: () => void

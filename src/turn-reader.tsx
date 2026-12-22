@@ -11,7 +11,7 @@ export function TurnReader(props: { api: InspectorUI; block: Block; label: strin
   const color = () => props.api.theme.border.base
   let scroll: ScrollBoxRenderable | undefined
   useKeyboard((key) => {
-    if (key.defaultPrevented || inputBlocked(props.api)) return
+    if (inputBlocked(props.api, key)) return
     if (key.name === "escape") { key.preventDefault(); props.close(); return }
     if (!["up", "down", "left", "right", "pageup", "pagedown", "home", "end"].includes(key.name)) return
     key.preventDefault()

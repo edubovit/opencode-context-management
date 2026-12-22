@@ -1,10 +1,27 @@
-import type { SessionMessageInfo } from "@opencode/client"
+import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
+import { KEY } from "./config.ts"
+import { readPolicy, type Policy } from "./ledger.ts"
 import type { Envelope } from "./model.ts"
 
 export function isTaskInput(message: SessionMessageInfo): message is
   Extract<SessionMessageInfo, { type: "user" }> |
-  Extract<SessionMessageInfo, { type: "synthetic" }> & { metadata: { source: "automation" } } {
-  return message.type === "user" || (message.type === "synthetic" && message.metadata?.source === "automation")
+  Extract<SessionMessageInfo, { type: "synthetic" }> & { metadata: { source: "automation" | "goal" } } {
+  if (message.type !== "synthetic") return message.type === "user"
+  const { metadata, description } = message
+  // Only the kickoff has a description. A reviewer's continuation, a
+  // resume, or a post-checkpoint reminder is not another user objective.
+  return metadata?.source === "automation" || (metadata?.source === "goal" &&
+    typeof metadata.goalID === "string" && !!metadata.goalID && !!description && metadata.reminder !== true)
+}
+
+// Old ledgers can span a goal kickoff inside another turn, or freeze a
+// boundary at a failed compaction. Preserve that grouping for those IDs.
+// This is a layout hint only; replay still requires exact source hashes.
+export function savedContextIDs(session: SessionInfo, layout?: Pick<Policy, "sources">) {
+  const ledger = session.metadata?.[KEY]
+  if (!layout && ledger && typeof ledger === "object" && !Array.isArray(ledger) && ledger.sessionID === session.id)
+    layout = readPolicy(session)
+  return new Set(layout?.sources?.filter(source => !source.user).map(source => source.id))
 }
 
 // OpenCode records these before a step, then sends them as chronological

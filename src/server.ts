@@ -6,6 +6,7 @@ import type { AutoWarning } from "./auto-state.ts"
 import { AGENT, EDIT_AGENT, settings, type Settings } from "./config.ts"
 import { pluginHost, type PluginContext } from "./host.ts"
 import { withHistoryContext } from "./host-runtime.ts"
+import { atLeast26 } from "./host-version.ts"
 import { requestHooks } from "./request-hook.ts"
 import { errorMessage } from "./rpc.ts"
 import { registerControl, type LiveProgress } from "./server-rpc.ts"
@@ -49,7 +50,11 @@ export async function setupServer(
     try { await adapter.nativeSession(sessionID) }
     catch (error) { if (!stop.signal.aborted) console.error("Context manager fork initialization:", errorMessage(error)) }
   })
-  await registerSpill(ctx, store, config.spill, stop.signal)
+  // Since 2.6.4 the runner keeps both ends and saves the full text after
+  // nested calls have returned. Avoid reading the whole session per tool,
+  // and let the user's native tool_output limits take effect.
+  if (ctx.options.spill !== undefined || !atLeast26(ctx.app.version, 4))
+    await registerSpill(ctx, store, config.spill, stop.signal)
   await store.cleanupOutputs()
 
   async function listen() {
@@ -137,9 +142,12 @@ function registerSpill(ctx: PluginContext, store: Storage, limits: Settings["spi
       return
     }
     const outputPath = await store.spill(text)
+    const preview = spillPreview(text, limits, outputPath)
+    const first = parts.indexOf(texts[0])
     event.result = {
       ...event.result,
-      content: [{ type: "text", text: spillPreview(text, limits, outputPath) }, ...parts.filter(part => part.type !== "text")],
+      content: parts.map((part, index) => index === first ? { ...part, text: preview } : part)
+        .filter((part, index) => index === first || part.type !== "text"),
       metadata: { ...metadata, truncated: true, outputPath },
     }
   })

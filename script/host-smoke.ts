@@ -10,6 +10,7 @@ import { remoteHost } from "../src/control.ts"
 import { settings, KEY, VERSION } from "../src/config.ts"
 import { POLICY_VERSION } from "../src/ledger.ts"
 import { fixture } from "./host-fixture.ts"
+import { atLeast26 } from "../src/host-version.ts"
 import { ContextManager } from "../src/rpc.ts"
 import { verifyInspector } from "./host-tui.ts"
 import { SUMMARIZER_SYSTEM } from "../src/summarize.ts"
@@ -57,8 +58,18 @@ try {
   assert.match(attempt.error.message, /Context manager owns compaction/)
   assert.deepEqual(afterGuard.slice(0, guardSource.length), guardSource)
   assert.equal(test.requests.length, guardCalls)
+  const beforeFailed = (await guard.load()).blocks
+  assert.equal(beforeFailed.length, 1)
+  assert.ok(!beforeFailed[0].sourceIDs.includes(attempt.id))
+  await guard.deleteRanges([beforeFailed[0].sourceIDs])
+  await test.client.session.generate({ ...guarded, prompt: "Check after refused compaction" })
+  assert.doesNotMatch(JSON.stringify(test.requests.at(-1)?.messages), /Nonempty context for manual native compaction/)
+  await guard.restoreRanges([beforeFailed[0].sourceIDs])
+  await test.client.session.generate({ ...guarded, prompt: "Check restoration after refused compaction" })
+  assert.match(JSON.stringify(test.requests.at(-1)?.messages), /Nonempty context for manual native compaction/)
+  assert.deepEqual(await test.client.session.context(guarded), afterGuard)
   await guard.dispose()
-  checks.push("admitted manual native compact on nonempty history fails at the plugin guard without a provider request or completed checkpoint")
+  checks.push("manual native compact fails without dispatch or a checkpoint; the preceding turn remains editable and restorable")
   for (const options of [{ reasoning: true }, { reasoning: false, tools: "large" as const }, { reasoning: true, tools: "large" as const }, { reasoning: false, tools: "all" as const }, { reasoning: true, tools: "all" as const }, { reasoning: true, tools: "delete" as const }]) {
     const controller = await make()
     await send(controller, "ROOT_FACT EXERCISE_TOOL")
@@ -330,6 +341,7 @@ try {
   assert.equal(partialBatch.entries.filter((entry) => entry.status === "ready").length, 1)
   assert.equal((await partial.load()).policy.operations.length, 0)
   assert.match(partialBatch.entries.find((entry) => entry.status === "error")!.error!, /output limit/)
+  assert.equal(continuations, 0, "A continuation cannot repair a truncated helper answer")
   assert.deepEqual((await test.client.session.get({ sessionID: partial.sessionID })).metadata, partialMetadata)
   assert.deepEqual(await test.client.session.context({ sessionID: partial.sessionID }), partialHistory)
   await assert.rejects(partialBatch.apply(), /Every range/)
@@ -346,7 +358,7 @@ try {
   assert.ok(retryWire.includes("COMPLETE_BEGINNING READY COMPLETE_END"))
   assert.ok(retryWire.includes("COMPLETE_BEGINNING RETRIED COMPLETE_END"))
   assert.ok(!retryWire.includes("CONTINUATION_TAIL_ONLY") && !retryWire.includes("TRUNCATED_BEGINNING"))
-  checks.push(`truncated sibling (${continuations} continuations) blocks partial application; retry only failed helper, complete beginnings/endings on next request`)
+  checks.push("truncated sibling stops before continuation and blocks partial application; retry only failed helper, complete beginnings/endings on next request")
 
   const cancelEditor = new SummaryEditor(partial, await partial.summary((await partial.load()).blocks[0].summaryID!))
   const release = test.hold()
@@ -408,15 +420,24 @@ try {
   await control.command(interruptedID, { action: "resume", pauseID: successor.id })
   await test.client.experimental.session.wait({ sessionID: interruptedID }, { signal: AbortSignal.timeout(45000) })
   const resumed = test.calls.slice(requestsBeforeStop).filter(call => call.scope.sessionID === interruptedID)
-  assert.equal(resumed.length, 1)
+  // The durable inbox (2.6.5+) drains queued work after a pending steer has
+  // woken the successor. The interrupted request itself must never dispatch.
+  const drainsQueue = atLeast26(test.hostVersion, 5)
+  assert.equal(resumed.length, drainsQueue ? 2 : 1)
   const resumedWire = JSON.stringify(resumed[0].wire.messages)
   assert.equal(resumedWire.match(/NEXT_STEER/g)?.length, 1)
   assert.doesNotMatch(resumedWire, /PARKED_QUEUE|OLDER_HISTORY/)
+  if (drainsQueue) {
+    const queuedWire = JSON.stringify(resumed[1].wire.messages)
+    assert.match(queuedWire, /NEXT_STEER[\s\S]+Fixture final response[\s\S]+PARKED_QUEUE/)
+    assert.equal(queuedWire.match(/PARKED_QUEUE/g)?.length, 1)
+    assert.doesNotMatch(queuedWire, /OLDER_HISTORY/)
+  }
   await send(handoff, "NORMAL_WAKE")
   const history = await test.client.session.context({ sessionID: interruptedID })
   for (const text of ["STOP_BEFORE_STEER", "NEXT_STEER", "PARKED_QUEUE", "NORMAL_WAKE"])
     assert.equal(history.filter(message => message.type === "user" && message.text === text).length, 1)
-  checks.push("Stop hands the steer to a fresh gate, leaves queued input parked until normal wake and rejects stale Resume")
+  checks.push("Stop hands the steer to a fresh gate; queued input follows it exactly once and stale Resume is rejected")
 
   const stopped = await make()
   await send(stopped, "OVER_BUDGET " + "Earlier useful facts. ".repeat(4500))

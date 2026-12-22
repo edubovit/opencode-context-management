@@ -67,6 +67,14 @@ export function budgetUnits(
     if (message.role === "system" && message.tools)
       units.push(unit("tool-update", id, message.tools, JSON.stringify({ add: message.tools.add.map(declaration), remove: message.tools.remove }), basis))
     for (const part of message.content) {
+      // Chat can hoist tool media into a user message with a text label.
+      // Keep labels separate so older paired samples still match the media.
+      // Direct prompt labels are already text parts in the hook.
+      if (part.type === "tool-result" && part.result.type === "content") {
+        for (const file of part.result.value)
+          if (file.type === "file" && file.name && /^(image|audio|video)\//i.test(file.mime))
+            units.push(unit("tool-media-label", id, [part.id, file.name], file.name, basis))
+      }
       const item = partUnit(part, id, basis)
       units.push(item)
       if (message.role !== "assistant" || part.type !== "reasoning") continue

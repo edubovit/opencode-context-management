@@ -3,7 +3,11 @@ import type { Settings } from "./config.ts"
 
 export type ModelChoice = { providerID: string; modelID: string; variant?: string }
 export type Usage = { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
-export type Model = Pick<ModelInfo, "id" | "providerID" | "canonical" | "modelID" | "name" | "package" | "limit"> & { variants: { id: string }[]; defaultVariant?: string }
+export type Model = Pick<ModelInfo, "id" | "providerID" | "canonical" | "modelID" | "name" | "package" | "limit"> & {
+  variants: { id: string }[]
+  defaultVariant?: string
+  persistentVariant?: true
+}
 export type Session = Pick<SessionInfo, "id" | "parentID" | "model" | "revert" | "location" | "title" | "time"> & { metadata?: Record<string, unknown> }
 type MessageBase = {
   id: string; sessionID: string; agent: string; time: { created: number; completed?: number }
@@ -17,21 +21,27 @@ export type AssistantMessage = MessageBase & {
 export type Message = UserMessage | AssistantMessage
 export type Envelope = { info: Message; parts: Part[] }
 
-// Persistent is a session mode: its extra step prompts would invalidate
-// a helper's single admitted input. Only inherit ordinary variants.
-export function persistentMode(providerID: string, variant?: string) {
-  return providerID === "openai" && variant === "persistent"
+// Core always treats openai/persistent as a session mode. Other providers
+// can use the same name for an ordinary variant, so consult the catalog.
+export function persistentMode(model: Pick<Model, "providerID" | "persistentVariant">, variant?: string) {
+  return variant === "persistent" && (model.providerID === "openai" || model.persistentVariant === true)
 }
 
-export function summaryModel(main: ModelChoice | undefined, helper: Settings["summarizer"]): ModelChoice | undefined {
+export function summaryModel(main: ModelChoice | undefined, helper: Settings["summarizer"], model: Model | undefined): ModelChoice | undefined {
   if (helper.providerID && helper.modelID) return { providerID: helper.providerID, modelID: helper.modelID, variant: helper.variant }
   if (!main) return
-  return { ...main, variant: helper.variant ?? (persistentMode(main.providerID, main.variant) ? "default" : main.variant) }
+  return { ...main, variant: helper.variant ?? (persistentMode(model ?? main, main.variant) ? "default" : main.variant) }
 }
 
-export function requireHelperModel(choice: ModelChoice) {
-  if (persistentMode(choice.providerID, choice.variant))
-    throw new Error("OpenAI Persistent adds extra input to summary helpers. Choose the default effort or another variant.")
+export function requireHelperModel(choice: ModelChoice, models: Model[]) {
+  if (!choice.providerID || !choice.modelID) throw new Error("Choose a compaction model first")
+  const model = models.find(m => m.id === choice.modelID && m.providerID === choice.providerID)
+  if (persistentMode(model ?? choice, choice.variant))
+    throw new Error("Persistent mode adds extra input to summary helpers. Choose the default effort or another variant.")
+  if (!model) throw new Error("Summarizer model is unavailable; select a connected provider/model")
+  if (choice.variant && choice.variant !== "default" && !model.variants.some(variant => variant.id === choice.variant))
+    throw new Error(`Unsupported reasoning variant: ${choice.variant}`)
+  return model
 }
 
 export function requireNoUndo(session: Pick<Session, "revert">) {

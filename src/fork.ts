@@ -2,7 +2,7 @@ import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import { activeMessages, emptyPolicy, hash, project, type Policy } from "./context.ts"
 import { transcriptView } from "./normalize.ts"
 import { retainPolicy } from "./retention.ts"
-import { revertPolicy } from "./revert.ts"
+import { rememberPolicy, revertPolicy } from "./revert.ts"
 
 const instructionNotice = (message: SessionMessageInfo) => message.type === "system" && message.metadata?.notice === "instructions"
 
@@ -49,9 +49,15 @@ export function inheritFork(source: SessionInfo, native: readonly SessionMessage
   }
   // A native revert can commit before the parent next opens its saved ledger.
   // Reconcile the snapshot against the full source, never the shorter fork.
-  const sourceRaw = transcriptView(source, native)
+  const sourceRaw = transcriptView(source, native, source.model, original)
   const snapshot = revertPolicy(sourceRaw, original)
   const inherited = project(activeMessages(sourceRaw), snapshot)
-  const raw = activeMessages(transcriptView(target, copied))
-  return retainPolicy(raw, inherited, snapshot, ids, target.id)
+  // Carry legacy grouping across reassigned IDs. Recompute the actual
+  // manifest from the proved copy; parent hashes contain the old IDs.
+  const sources = snapshot.sources?.flatMap(source => {
+    const id = ids.get(source.id)
+    return id ? [{ ...source, id }] : []
+  })
+  const raw = transcriptView(target, copied, target.model, { sources })
+  return rememberPolicy(raw, retainPolicy(activeMessages(raw), inherited, snapshot, ids, target.id))
 }

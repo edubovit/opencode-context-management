@@ -36,11 +36,11 @@ Install from source with OpenCode **>=2.4.3 <3**, Node.js **22+** and npm. There
 
 3. In an open terminal session, run **`/context-manager`** or choose **Context manager** from the command palette (**Ctrl+P**).
 
-**`compaction.auto: false` is required.** OpenCode checks for [native compaction](https://opencode.ai/docs/compaction) before the plugin runs. The setting disables OpenCode's automatic checkpoints, background and idle summaries, and overflow recovery, leaving existing checkpoints and plugin cleanup intact. Use `/context-manager` and avoid `/compact`. A manual request can still be accepted. The plugin refuses new native compaction calls, but OpenCode can reuse a summary prepared before the plugin was enabled.
+**`compaction.auto: false` is required.** OpenCode checks for [native compaction](https://opencode.ai/docs/compaction) before the plugin runs. This setting disables OpenCode's automatic checkpoints, background summaries and overflow recovery. It leaves existing checkpoints and plugin cleanup intact. Use `/context-manager` and avoid `/compact`. OpenCode can still accept a manual request or reuse a summary prepared before the plugin was enabled. The plugin refuses fresh native compaction calls. A failed attempt leaves the preceding turn editable.
 
 **Updating:** Upgrade OpenCode first. Configuration and plugin changes can reload live. Update dependencies between sessions, then restart the service and reconnect the terminal so plugin versions match. For [development](docs/contributing/README.md), keep the live installation in a separate frozen clone.
 
-Version 4.11 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. The request accounting cache is rebuilt automatically. Back up before upgrading: older versions may be unable to read the new cache or ledger. Older configurations may still contain `autocompaction.estimateMultiplier`; valid values are accepted and ignored. Use `headroom` to set the safety margin.
+Version 4.12 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. Back up before upgrading: older versions may be unable to read the current cache, ledger or turn boundaries. Older configurations may still contain `autocompaction.estimateMultiplier`; valid values are accepted and ignored. Use `headroom` to set the safety margin.
 
 ## Select and reduce context
 
@@ -76,7 +76,7 @@ Reasoning pruning can combine with one tool mode. All other actions run separate
 
 Counts, summaries and exports follow OpenCode's partial replay of interrupted attempts, even on rows marked **reasoning pruned**. Late background results and resumed work stay outside saved reductions and may appear as a continuation with the same turn number.
 
-OpenCode 2.6 automation tasks start their own **USER** turns. The latest task is protected during cleanup, just like a typed prompt. Ordinary background notices remain part of the surrounding context. OpenAI Persistent clock and deadline reminders stay in the model request as instructions and cannot be selected for deletion.
+OpenCode 2.6 automation tasks and new `/goal` objectives start their own **USER** turns. The latest task is protected during cleanup, just like a typed prompt. Goal feedback, reminders and ordinary background notices stay with the surrounding work. Previously saved ranges keep their original boundaries. Persistent clock and deadline reminders stay in the model request as instructions and cannot be selected for deletion.
 
 ### Split and merge subturns
 
@@ -126,7 +126,7 @@ The screen shows ready/total, status and elapsed time. **Revising: too large / t
 
 **≈** estimates generated output and reasoning, including reviews and excluding input. Ready counts measure only the accepted draft. Estimates can change as fragments join or a completed response supplies a reasoning count. Buffered output, hidden reasoning or missing updates need not mean a stalled job. Counts are neither billing totals nor time estimates.
 
-Helpers reject empty, failed, cancelled, blocked or incomplete responses, including truncated output followed by a successful continuation. Extra user or synthetic input before result collection also invalidates the response.
+Helpers reject empty, failed, cancelled, blocked or incomplete responses. They stop before spending another call on a continuation of an empty or truncated draft. OpenCode can still retry a transient provider failure before output begins. Extra user or synthetic input invalidates the draft. Retrying a failed or cancelled assisted edit starts a fresh dialogue with the last usable text.
 
 ### Edit an applied summary
 
@@ -199,7 +199,7 @@ For retained encrypted reasoning, token estimates use the response's reported re
 
 On supported routes, switching only reasoning effort (for example `max` → `medium`) can keep the previous measurement when OpenCode appends a matching effort update. This avoids unnecessary cleanup; provider cache hits remain up to the provider. Other changes to the host, agent, tokenizer, model, limits, settings, route or account can invalidate samples. Changing effort or account **during a pause** still invalidates Resume. Forks and committed reverts establish fresh measurements.
 
-The guard estimates images and PDFs with fixed allowances and inline audio/video by payload size. Text, JSON and errors count as text. OpenCode may filter media or retry without older attachments after the check. Leave headroom for unknown overhead.
+The guard estimates images and PDFs with fixed allowances and inline audio/video by payload size. It includes names that may accompany tool images, audio and video as text. Text, JSON and errors count as text. OpenCode may filter media or retry without older attachments after the check. Leave headroom for unknown overhead.
 
 If a router changes models, expose the **target model** in OpenCode's catalog. The guard refuses requests when it cannot verify that model's limits. During a pause, the inspector uses the target model's tokenizer for counts, splits and pruning, even when the session selector still shows the router.
 
@@ -284,11 +284,11 @@ Numeric values and the fallback encoding are defaults. Replace the sample path. 
 
 ### Limit tool output
 
-**New results (`spill`).** When eligible text from a successful model-requested tool exceeds either limit, the plugin saves it on the server and returns a preview with the file path. Each end fits both budgets without splitting Unicode characters. Notices and paths are extra. Attachments and intermediate results for other tools or Code Mode scripts stay intact.
+**New results.** On OpenCode **2.6.4+**, omit `spill` to use OpenCode's built-in head-and-tail previews. The host saves full output on the server and applies its [`tool_output.max_lines` and `tool_output.max_bytes`](https://opencode.ai/docs/config#output) limits (defaults: 2,000 lines and 50 KiB). This avoids a full session read for each tool result.
 
-OpenCode handles tool errors and outputs already truncated by the tool. For eligible successful text, the plugin marks whether it truncated the result so OpenCode skips a second cut. Configure the plugin's `spill` limits for these results.
+**Custom previews (`spill`).** Setting `spill`, even to `{}`, selects the plugin's limits and storage for eligible successful tool text. This is also the default on older hosts. Choose this mode for a different `headShare` or separate limits. Each end fits both budgets without splitting Unicode characters. Notices and paths are extra. The plugin preserves attachments, leaves nested and Code Mode intermediate results alone and marks handled results to prevent a second cut. OpenCode handles errors and results already truncated by a tool.
 
-**Existing results (`prune`).** Only **Prune tools (large)** uses these limits. `head + tail < threshold` is required. With defaults, results over 3,000 tokens keep up to 1,000 beginning and 500 ending tokens plus omission/path notices. Lowering the threshold to `1500` also requires lowering head or tail. Cuts that save nothing are skipped.
+**Existing results (`prune`).** Only **Prune tools (large)** uses these limits. `head + tail < threshold` is required. With defaults, results over 3,000 tokens keep up to 1,000 beginning and 500 ending tokens plus an omission notice and any full-output path supplied in metadata. An error may have a path only in its text; restore the pruning layer to see the original preview. Lowering the threshold to `1500` also requires lowering head or tail. Cuts that save nothing are skipped.
 
 | Option | Default | Meaning and constraints |
 | --- | --- | --- |
@@ -315,14 +315,14 @@ Tokenizer settings affect local estimates and pruning, never provider tokenizati
 
 Without an explicit session model, the inspector uses the latest assistant model and effort when available. **m/t** override the helper locally without changing configuration or the main model. IDs select existing models; configure providers, credentials and limits in OpenCode.
 
-When the main session uses OpenAI **Persistent**, helpers inherit the model with **default** effort. Explicit `openai` / `persistent` helper requests are rejected before dispatch: the mode injects extra prompts into the helper dialogue. Choose another effort for summaries and assisted edits.
+When the main session uses **Persistent**, helpers inherit the model with **default** effort. The mode injects extra prompts, so the picker excludes it and explicit requests are rejected before dispatch. This covers OpenAI and the additional providers supported by OpenCode 2.6.7. An unrelated custom variant with the same name stays available.
 
 ## Storage, privacy and limits
 
 - **Session data:** OpenCode metadata stores reductions and strategy. Pruning and deletion leave original messages and spills intact. Disabling the plugin can expose stored context again.
 - **Summary privacy:** Helpers are instructed to omit secret values from their replies. This provides no guaranteed redaction. Selected text and any included background reach the helper model before it answers. Use an appropriate provider and keep sensitive data out of its input.
-- **Server files:** Runtime captures, accounting caches, spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/`, keyed by the absolute working directory. Only spills older than seven days are cleaned automatically at startup.
-- **Exports:** **o** saves normalized effective context before provider conversion. Hidden restoration layers are excluded. Audit history can contain summary revisions and sensitive text; captures can include instructions and tool definitions. OpenCode Desktop's Context panel and JSON export read stored messages and may include material you removed from the effective context.
+- **Server files:** Runtime captures, accounting caches, plugin spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/`, keyed by the absolute working directory. Only plugin spills older than seven days are cleaned automatically at startup. OpenCode manages its own `tool-output` directory and retention.
+- **Exports:** **o** saves normalized effective context before provider conversion. Hidden restoration layers are excluded. Audit history can contain summary revisions and sensitive text; captures can include instructions and tool definitions. OpenCode Desktop's Context panel and native Markdown and JSON exports read stored messages and may include material you removed from effective context.
 - **Other OpenCode features:** Search, memory and `/goal` can read stored history. A goal review can include earlier user excerpts or request native compaction on overflow. Avoid using context edits to hide sensitive data from these features. Standalone Code Mode `llm()` requests carry their own input; session generations with history use the plugin's edits.
 - **Remote use:** Controls use OpenCode's authenticated RPC without a separate listener or credentials file. The terminal needs access to plugin source. Exports and spills stay on the server.
 - **Editing:** Wait for running shells and streaming tools to finish. Native checkpoints are read-only. Signed reasoning, encrypted checkpoints and stateful transports have limited support. There is no automatic summary repair, orphaned-helper crash recovery or protection against concurrent external metadata writes.

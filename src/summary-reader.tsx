@@ -61,7 +61,7 @@ export function SummaryReader(props: {
     setNotice(warning ?? "Summary updated. The edit conversation is closed. Saved revisions cannot be undone.")
   }
   useKeyboard((key) => {
-    if (key.defaultPrevented || inputBlocked(props.api) || props.modalOpen()) return
+    if (inputBlocked(props.api, key) || props.modalOpen()) return
     if (mode() === "request" && !ownsInspectorInput(props.api, props.sessionID)) return
     if (help()) { if (key.name === "escape" || key.name === "?") { key.preventDefault(); setHelp(false) }; return }
     if (key.name === "escape") {

@@ -106,6 +106,21 @@ async function setup(...args: Parameters<typeof renderInspector>) {
 
 const subturnOptions = { subturns: { minTokens: 100, minSplitTokens: 500 } }
 
+test("the host's Super+K shortcut cannot move the turn cursor or trigger inspector actions", async t => {
+  const view = await setup(t)
+  await view.type(" j")
+  await view.until(() => view.title(1).startsWith("●"))
+  for (const name of ["k", "c"]) {
+    view.screen.renderer.keyInput.processParsedKey({
+      name, super: true, ctrl: false, meta: false, option: false, shift: false, number: false,
+      source: "kitty", raw: name, sequence: name, eventType: "press",
+    })
+    await view.screen.renderOnce()
+    assert.ok(view.title(1).startsWith("●"), view.frame())
+    assert.ok(!view.find("cm-compaction-config"))
+  }
+})
+
 function subturnFixture({ data }: ReturnType<typeof fixtureHost>) {
   data.messages = messages(data.session.id, 9).filter((message, index) => message.info.role === "assistant" || index % 6 === 0)
   for (const message of data.messages) for (const part of message.parts)
@@ -874,6 +889,18 @@ test("immediate restoration still rechecks idle state before applying", async (t
   await view.until(() => view.frame().includes("Wait for the main session to become idle"))
   assert.equal(readPolicy(view.data.session).revision, 1)
   assert.equal(view.data.jobs, 0)
+})
+
+for (const providerID of ["openai", "gateway", "custom"]) test(`effort picker distinguishes Persistent from custom variants on ${providerID}`, async t => {
+  const view = await setup(t, 140, 40, ({ data }) => {
+    data.session.model = { providerID, id: data.model.id, variant: "high" }
+    data.model.providerID = providerID
+    data.model.variants.push({ id: "persistent" })
+    if (providerID === "gateway") data.model.persistentVariant = true
+  })
+  await view.type("t")
+  await view.until(() => view.frame().includes("Choose reasoning effort / variant"))
+  assert.equal(view.frame().includes("persistent"), providerID === "custom")
 })
 
 test("configuration picker consumes model keys, keeps selection and fits a small terminal", async (t) => {

@@ -12,7 +12,7 @@ test("V2 host creates owned deny-all helpers and separates admission, completion
   const mock = mockContext()
   const adapter = pluginHost(mock.context)
   const id = await adapter.host.createJob("summary", "ses_native")
-  assert.equal(adapter.manualJob(id), false)
+  await assert.rejects(adapter.dispatchHelper(id, async () => {}), /No live request/)
   assert.equal(mock.state.created[0].agent, AGENT)
   assert.deepEqual(mock.state.created[0].permissions, [{ action: "*", resource: "*", effect: "deny" }])
   assert.ok(!("parentID" in mock.state.created[0]), "native child sessions report their completed round into their parent's inbox")
@@ -31,11 +31,20 @@ test("helper trigger belongs to the live owner, not persisted or inherited metad
   const adapter = pluginHost(mock.context)
   const manual = await adapter.host.createJob("summary", "ses_native", "manual")
   const automatic = await adapter.host.createJob("summary", "ses_native", "auto")
-  assert.equal(adapter.manualJob(manual), true)
-  assert.equal(adapter.manualJob(automatic), false)
+  const prompt = mock.context.session.prompt
+  const triggers: string[] = []
+  mock.context.session.prompt = async input => {
+    await adapter.dispatchHelper(input.sessionID, async (promptID, trigger) => {
+      assert.equal(promptID, input.id)
+      triggers.push(trigger)
+    })
+    return prompt(input)
+  }
+  for (const id of [manual, automatic]) await adapter.host.generate(id, { providerID: "fixture", modelID: "model" }, "Test")
+  assert.deepEqual(triggers, ["manual", "auto"])
   assert.deepEqual(mock.sessions.get(manual)!.metadata, mock.sessions.get(automatic)!.metadata)
   await adapter.host.remove(manual)
-  assert.equal(adapter.manualJob(manual), false)
+  await assert.rejects(adapter.dispatchHelper(manual, async () => {}), /No live request/)
   await adapter.close()
 })
 
@@ -88,7 +97,7 @@ test("owner deletion during the final history read rejects the reply and coalesc
   await reading.promise
   const deleting = adapter.deleted("ses_native"), removal = adapter.host.remove(id)
   assert.equal(adapter.owns(id, "ses_native"), false)
-  assert.equal(adapter.manualJob(id), false)
+  await assert.rejects(adapter.dispatchHelper(id, async () => {}), /No live request/)
   releaseRead.resolve()
   await assert.rejects(result, /cancelled/)
   releaseRemove.resolve()

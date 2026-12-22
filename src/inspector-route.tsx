@@ -60,7 +60,7 @@ export function InspectorRoute(props: Route) {
       .finally(() => remotes?.delete(current))
   })
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(api) || controller() || key.ctrl || key.meta) return
+    if (inputBlocked(api, key) || controller() || key.ctrl || key.meta) return
     if (key.name === "escape") { key.preventDefault(); back() }
     if (key.name === "f") { key.preventDefault(); void load() }
   })

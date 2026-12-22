@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { betweenLimits, payload } from "../test/nested-tool-fixture/server.ts"
+import { atLeast26 } from "../src/host-version.ts"
 import { fixture } from "./host-fixture.ts"
 
 const test = await fixture(process.argv[2])
@@ -9,20 +10,19 @@ let passed = false
 const checks: string[] = []
 try {
   test.config.plugins.push(path.join(test.repo, "test/nested-tool-fixture"))
-  for (const plugin of test.config.plugins) if (typeof plugin !== "string") {
-    Object.assign(plugin.options, { spill: { maxLines: 12, maxBytes: 256 } })
-  }
   test.config.permissions.push(...["fixture_inner", "fixture_outer", "fixture_direct"].map(action => ({ action, resource: "*", effect: "allow" })))
-  await writeFile(test.configPath, JSON.stringify(test.config))
-  await test.restart()
+  Object.assign(test.config, { tool_output: { max_lines: 8, max_bytes: 640 } })
   let directArtifact = ""
-  for (const name of ["fixture_inner", "fixture_outer", "fixture_direct"]) {
-    if (name === "fixture_direct") {
-      const maxBytes = 100_000
-      assert.ok(50 * 1024 < Buffer.byteLength(betweenLimits) && Buffer.byteLength(betweenLimits) < maxBytes)
-      for (const plugin of test.config.plugins) if (typeof plugin !== "string") {
-        Object.assign(plugin.options, { spill: { maxLines: 3000, maxBytes } })
-      }
+  const maxBytes = 100_000
+  assert.ok(50 * 1024 < Buffer.byteLength(betweenLimits) && Buffer.byteLength(betweenLimits) < maxBytes)
+  for (const [name, spill] of [
+    ["fixture_inner", undefined],
+    ["fixture_inner", { maxLines: 12, maxBytes: 256 }],
+    ["fixture_outer", { maxLines: 12, maxBytes: 256 }],
+    ["fixture_direct", { maxLines: 3000, maxBytes }],
+  ] as const) {
+    if (name !== "fixture_outer") {
+      for (const plugin of test.config.plugins) if (typeof plugin !== "string") Object.assign(plugin.options, { spill })
       await writeFile(test.configPath, JSON.stringify(test.config))
       await test.restart()
     }
@@ -40,7 +40,21 @@ try {
     const requests = test.calls.filter(c => c.scope.sessionID === sessionID)
     assert.equal(requests.length, 2)
     assert.deepEqual(requests[1].wire.messages.filter(m => m.role === "tool").map(m => m.content), [content])
-    if (name === "fixture_inner") {
+    if (!spill) {
+      if (atLeast26(test.hostVersion, 4)) {
+        assert.match(content, /^CHILD_HEAD[\s\S]*full output saved to [\s\S]*CHILD_TAIL$/)
+        assert.doesNotMatch(content, /CHILD_MIDDLE|Context manager/)
+        assert.equal(state.metadata?.truncated, true)
+        const artifact = state.metadata?.outputPath
+        assert.ok(typeof artifact === "string" && path.relative(test.root, artifact).split(path.sep)[0] === "data")
+        assert.equal(await readFile(artifact, "utf8"), payload)
+        assert.ok(Buffer.byteLength(content) < 640)
+        checks.push("native tool_output limits, head and tail, exact saved bytes and immediate provider replay")
+      } else {
+        assert.equal(content, payload)
+        checks.push("older host keeps plugin limits by default")
+      }
+    } else if (name === "fixture_inner") {
       assert.match(content, /^CHILD_HEAD[\s\S]*\[Context manager: middle omitted;[\s\S]*CHILD_TAIL/)
       assert.doesNotMatch(content, /CHILD_MIDDLE/)
       const artifact = /\[Full output: (.+)\]$/.exec(content)?.[1]

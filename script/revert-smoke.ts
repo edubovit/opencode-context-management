@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fixture } from "./host-fixture.ts"
+import { atLeast26 } from "../src/host-version.ts"
 import { terminal } from "./terminal.ts"
 import { verifyRevertEdges } from "./revert-edges.ts"
 import { Controller } from "../src/controller.ts"
@@ -168,18 +169,26 @@ try {
   assert.equal(requests(fork.id).length, 0)
   await test.client.session.revert.clear({ sessionID: fork.id })
   await test.client.experimental.session.wait({ sessionID: fork.id })
+  const parked = atLeast26(test.hostVersion, 5)
+  if (parked) {
+    // A resume:false fork notice no longer rings the durable inbox on redo.
+    assert.deepEqual(await native(fork.id), copied)
+    assert.equal(requests(fork.id).length, 0)
+    assert.deepEqual((await child.load()).blocks, inherited.blocks)
+    await send(fork.id, "WAKE_RESTORED_FORK")
+  }
   const awake = await native(fork.id)
   assert.deepEqual(awake.slice(0, copied.length), copied)
   const appended = awake.slice(copied.length).filter(message => message.type !== "idle")
-  assert.deepEqual(appended.map(message => message.type), ["synthetic", "assistant"])
+  assert.deepEqual(appended.map(message => message.type), parked ? ["synthetic", "user", "assistant"] : ["synthetic", "assistant"])
   const notice = appended[0]
   assert.ok(notice.type === "synthetic" && notice.text.startsWith("<fork-notice>"))
   assert.equal(requests(fork.id).length, 1)
   assert.ok(JSON.stringify(requests(fork.id)[0].wire.messages).includes(JSON.stringify(notice.text).slice(1, -1)))
   const settled = await child.load()
   assert.deepEqual(settled.policy, inherited.policy)
-  assert.deepEqual(settled.blocks.slice(0, -1), inherited.blocks)
-  assert.deepEqual(settled.blocks.at(-1)?.sourceIDs, appended.map(message => message.id))
+  assert.deepEqual(settled.blocks.slice(0, inherited.blocks.length), inherited.blocks)
+  assert.deepEqual(settled.blocks.slice(inherited.blocks.length).flatMap(block => block.sourceIDs), appended.map(message => message.id))
   await probe(child, "fork-saved-turn-ends", 8)
   assert.equal(hash({ info: await info(parent.sessionID), native: await native(parent.sessionID) }), original)
 

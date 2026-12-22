@@ -1,5 +1,5 @@
 import type { Host } from "./host-contract.ts"
-import { visibleParts, type ModelChoice } from "./model.ts"
+import { requireHelperModel, visibleParts, type ModelChoice } from "./model.ts"
 import type { Settings } from "./config.ts"
 import { blockMessages, serialize, splitAfter, summaryRangeStart, type Block } from "./context.ts"
 import { contentTokens } from "./metrics.ts"
@@ -41,9 +41,9 @@ export class LastResort {
   constructor(private host: Host, private owner: string, private config: Settings) {}
 
   async summarize(blocks: Block[], choice: ModelChoice) {
-    const model = (await this.host.models()).find((model) => model.id === choice.modelID && model.providerID === choice.providerID)
+    const models = await this.host.models()
     this.check()
-    if (!model) throw new Error("Last-resort summary model is unavailable")
+    const model = requireHelperModel(choice, models)
     const basis = tokenBasis(choice, model, this.config.tokenizer)
     const capacity = Math.floor(inputBudget(model, 0).inputLimit)
     const estimate = (prompt: string) => inputEstimate(prompt, basis)

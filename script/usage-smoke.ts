@@ -8,6 +8,7 @@ import { Controller } from "../src/controller.ts"
 import { remoteHost } from "../src/control.ts"
 import { AGENT, settings } from "../src/config.ts"
 import { fixture } from "./host-fixture.ts"
+import { atLeast26 } from "../src/host-version.ts"
 import { SummaryBatch } from "../src/batch.ts"
 import { inputEstimate, summaryPrompt } from "../src/summarize.ts"
 import { Message } from "@opencode/ai"
@@ -412,6 +413,10 @@ try {
     const legacyCount = tokenCount(JSON.stringify(result))
     assert.ok(legacyCount > test.config.providers.fixture.models.fixture.limit.input, "Counting image bytes as text must exceed the fixture input limit")
     assert.ok(JSON.stringify(calls[1].wire.messages).includes(image.uri), "Stored image bytes must reach the provider unchanged")
+    if (atLeast26(test.hostVersion, 4)) {
+      assert.equal(image.name, "fixture-screenshot.png")
+      assert.equal(JSON.stringify(calls[1].wire.messages).split(image.name).length, 2, "one hoisted image label")
+    }
     const measured = await accounting(media)
     assert.equal(measured?.source, reported ? "provider-matched" : "local-fallback")
     assert.ok(measured!.tokens < 50000, JSON.stringify(measured))

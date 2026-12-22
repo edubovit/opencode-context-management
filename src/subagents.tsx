@@ -54,7 +54,7 @@ export function ChildList(props: { api: InspectorUI; load(cursor?: string): Prom
   })
   onCleanup(() => { alive = false; pop() })
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(props.api)) return
+    if (inputBlocked(props.api, key)) return
     if (key.name === "escape") { key.preventDefault(); props.back(); return }
     if (key.ctrl || key.meta) return
     const current = page()

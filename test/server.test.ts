@@ -450,12 +450,36 @@ for (const [target, field] of [["provider", "compatibility"], ["model", "compati
   assert.ok(await running instanceof Error)
 })
 
+// Run the actual primary hook while a prompt admission owns the helper.
+async function dispatchHelper(mock: Awaited<ReturnType<typeof setup>>, event: { sessionID: string; agent: string; messages: Message[] }, text = "Input") {
+  const sessionID = "ses_native"
+  const purpose = event.agent === EDIT_AGENT ? "edit" : "summary"
+  const jobID = await mock.rpc.createJob({ sessionID, purpose }, call)
+  assert.ok(typeof jobID === "string")
+  event.sessionID = jobID
+  const prompt = mock.context.session.prompt
+  mock.context.session.prompt = async input => {
+    const admitted = await prompt(input)
+    const history = mock.messages.get(jobID)!
+    const reply = history.pop()!
+    event.messages = [...event.messages, Message.make({ id: admitted.id, role: "user", content: text })]
+    await mock.hooks.get("context")!(event)
+    history.push(reply)
+    return admitted
+  }
+  try {
+    await mock.rpc.generate({ sessionID, jobID, purpose, text, model: { providerID: "fixture", modelID: "model" } }, call)
+  } finally {
+    mock.context.session.prompt = prompt
+    await mock.rpc.removeJob({ sessionID, jobID }, call)
+  }
+}
+
 test("V2 summary helpers receive isolated system context and no advertised tools", async (t) => {
   const mock = await setup(t)
-  mock.sessions.get("ses_native")!.metadata = { context_manager_job: true }
   const options = { maxTokens: 4096 }
   const event = { sessionID: "ses_native", agent: EDIT_AGENT, model: { providerID: "fixture", id: "model" }, messages: [], system: [{ type: "text", text: "Must not leak global instructions" }], tools: { shell: {} }, options }
-  await mock.hooks.get("context")!(event)
+  await dispatchHelper(mock, event)
   assert.deepEqual(event.system, [{ type: "text", text: SUMMARY_EDIT_SYSTEM }])
   assert.deepEqual(event.tools, {})
   assert.deepEqual(event.options, { maxTokens: 4096 })
@@ -484,10 +508,17 @@ test("only helpers strip chronological tool declarations, preserving mixed syste
   const messages = [add, mixed, plain]
   for (const hook of ["context", "generate"]) for (const agent of [AGENT, EDIT_AGENT, "build"]) {
     const helper = agent !== "build"
-    mock.sessions.get("ses_native")!.metadata = helper ? { context_manager_job: true } : {}
+    mock.sessions.get("ses_native")!.metadata = helper && hook === "generate" ? { context_manager_job: true } : {}
     const event = { sessionID: "ses_native", agent, model: { providerID: "fixture", id: "model" }, messages, system: [], tools: { shell: { description: "Shell", input: {} } }, options: {} }
-    await mock.hooks.get(hook)!(event)
-    assert.deepEqual(event.messages, helper ? [{ id: mixed.id, role: "system", content: mixed.content, metadata: mixed.metadata }, plain] : messages)
+    let expected = plain
+    if (helper && hook === "context") {
+      event.messages = [add, mixed]
+      await dispatchHelper(mock, event, "Keep the input")
+      const id = event.messages.at(-1)?.id
+      assert.ok(id)
+      expected = Message.make({ id, role: "user", content: "Keep the input" })
+    } else await mock.hooks.get(hook)!(event)
+    assert.deepEqual(event.messages, helper ? [{ id: mixed.id, role: "system", content: mixed.content, metadata: mixed.metadata }, expected] : messages)
     assert.deepEqual(Object.keys(event.tools), helper ? [] : ["shell"])
     assert.ok("tools" in add && "tools" in mixed)
   }
@@ -587,21 +618,18 @@ test("only live owned manual helpers bypass the hook budget, regardless of paren
     return { ...result, data: result.data.map((model) => ({ ...model, limit: { context: 100, input: 50, output: 50 } })) }
   }
   for (const purpose of ["summary", "edit"] as const) {
-    const id = await mock.rpc.createJob({ sessionID: "ses_native", purpose }, call)
-    if (typeof id !== "string") throw new Error("Missing job")
-    mock.messages.set(id, [{ id: "msg_input", type: "user", text, time: { created: 1 } }])
-    const event = { sessionID: id, agent: purpose === "edit" ? EDIT_AGENT : AGENT, model: { providerID: "fixture", id: "model" }, messages: [Message.make({ id: "msg_input", role: "user", content: text })], system: [{ type: "text", text: "Unrelated system" }], tools: { shell: {} }, options: { maxTokens: 32 } }
-    const before = JSON.stringify(event.messages)
-    await mock.hooks.get("context")!(event)
-    assert.equal(JSON.stringify(event.messages), before)
+    const event = { sessionID: "", agent: purpose === "edit" ? EDIT_AGENT : AGENT, model: { providerID: "fixture", id: "model" }, messages: [] as Message[], system: [{ type: "text", text: "Unrelated system" }], tools: { shell: {} }, options: { maxTokens: 32 } }
+    await dispatchHelper(mock, event, text)
+    const id = event.sessionID
+    assert.equal(event.messages.length, 1)
+    assert.deepEqual(event.messages[0].content, [TextPart.make(text)])
     assert.deepEqual(event.tools, {})
     assert.deepEqual(event.options, { maxTokens: 32 })
     assert.equal(await mock.store.budget(id), undefined)
     assert.equal(await mock.store.capture("ses_native"), undefined)
-    await mock.rpc.removeJob({ sessionID: "ses_native", jobID: id }, call)
     mock.sessions.set(id, { ...mock.sessions.get("ses_native")!, id, metadata: { context_manager_job: true, context_manager_manual: true } })
     mock.messages.set(id, [{ id: "msg_input", type: "user", text, time: { created: 1 } }])
-    await assert.rejects(mock.hooks.get("context")!(event), /exceeds helper input capacity/)
+    await assert.rejects(mock.hooks.get("context")!(event), /No live request/)
   }
 })
 
@@ -612,17 +640,28 @@ function runningCall(mock: ReturnType<typeof mockContext>) {
   return ids
 }
 
-test("V2 fresh spilling preserves structured output and attachments and owns the truncation marker", async (t) => {
-  const mock = await setup(t)
+test("native head/tail output handling avoids a history read for every tool unless spill is configured", async t => {
+  for (const version of ["2.6.0", "v2.6.3", "2.6.4", "2.6.7", "2.6.10", "2.7.0", "dev"]) {
+    const mock = await setup(t, mock => { mock.state.version = version })
+    assert.equal(mock.hooks.has("execute.after"), ["2.6.0", "v2.6.3", "dev"].includes(version), version)
+  }
+})
+
+test("explicit spilling preserves structured output, attachment order and the truncation marker", async (t) => {
+  const mock = await setup(t, mock => {
+    mock.state.version = "2.6.7"
+    Object.assign(mock.context, { options: { spill: { headShare: 0.3 } } })
+  })
   const ids = runningCall(mock)
   const output = { keep: "structured" }
   const file = { type: "file", uri: "data:image/png;base64,AA==", mime: "image/png" }
-  const event = { ...ids, status: "completed", result: { output, content: [{ type: "text", text: "HEAD\n" + "large line\n".repeat(4000) + "TAIL" }, file], metadata: { keep: true } as Record<string, unknown> } }
+  const event = { ...ids, status: "completed", result: { output, content: [file, { type: "text", text: "HEAD\n" + "large line\n".repeat(4000) }, file, { type: "text", text: "TAIL" }], metadata: { keep: true } as Record<string, unknown> } }
   await mock.hooks.get("execute.after")!(event)
   assert.equal(event.result.output, output)
-  assert.deepEqual(event.result.content[1], file)
-  assert.ok("text" in event.result.content[0])
-  assert.match(event.result.content[0].text, /HEAD[\s\S]*middle omitted[\s\S]*TAIL/)
+  assert.deepEqual(event.result.content.map(part => part.type), ["file", "text", "file"])
+  assert.deepEqual(event.result.content.filter(part => part.type === "file"), [file, file])
+  assert.ok("text" in event.result.content[1])
+  assert.match(event.result.content[1].text, /HEAD[\s\S]*middle omitted[\s\S]*TAIL/)
   assert.equal(event.result.metadata.truncated, true)
   assert.equal(event.result.metadata.keep, true)
 })

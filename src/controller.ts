@@ -198,7 +198,7 @@ export class Controller {
     try {
       if (this.purpose !== "edit") throw new Error("Use a summary-edit worker")
       if (!instruction.trim()) throw new Error("Describe the changes you want first")
-      const model = await this.resolveModel(choice)
+      const model = requireHelperModel(choice, await this.host.models())
       return await this.request(choice, model, summaryEditPrompt(summary, instruction))
     } finally {
       this.working = false
@@ -220,7 +220,7 @@ export class Controller {
       const chosen = override ?? this.defaultModel(loaded)
       if (!chosen) throw new Error("Choose a compaction model first")
       const choice = { ...chosen }
-      const model = await this.resolveModel(choice)
+      const model = requireHelperModel(choice, await this.host.models())
       const result = await generateSummary(op, loaded.blocks, selected, (text) => this.request(choice, model, text), isolation === "off" && loaded.runtime ? JSON.stringify(loaded.runtime) : undefined, isolation, onReview)
       return { ...result, revision: loaded.policy.revision, fingerprint: loaded.fingerprint, model: choice, jobID: this.job! }
     } catch (error) {
@@ -264,7 +264,9 @@ export class Controller {
   }
 
   defaultModel(loaded: Loaded): ModelChoice | undefined {
-    return summaryModel(sessionModel(loaded.session, loaded.raw, loaded.models), this.config.summarizer)
+    const main = sessionModel(loaded.session, loaded.raw, loaded.models)
+    const model = loaded.models.find(m => m.id === main?.modelID && m.providerID === main.providerID)
+    return summaryModel(main, this.config.summarizer, model)
   }
 
   private beginWork() {
@@ -272,16 +274,6 @@ export class Controller {
     if (this.working) throw new Error("A summary is already running")
     this.working = true
     this.cancelled = false
-  }
-
-  private async resolveModel(choice: ModelChoice) {
-    requireHelperModel(choice)
-    if (!choice.providerID || !choice.modelID) throw new Error("Choose a compaction model first")
-    const model = (await this.host.models()).find((m) => m.id === choice.modelID && m.providerID === choice.providerID)
-    if (!model) throw new Error("Summarizer model is unavailable; select a connected provider/model")
-    if (choice.variant && choice.variant !== "default" && !model.variants.some((variant) => variant.id === choice.variant))
-      throw new Error(`Unsupported reasoning variant: ${choice.variant}`)
-    return model
   }
 
   private async request(choice: ModelChoice, model: Model, text: string) {

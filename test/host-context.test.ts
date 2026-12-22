@@ -131,5 +131,7 @@ test("generate preserves standalone transient input after edits while validating
   await assert.rejects(generate({ ...event, messages: [canonical[0]] }), /absent/)
   await assert.rejects(generate({ ...event, messages: [transient, transient] }), /absent/)
   await assert.rejects(generate({ ...event, system: [{ type: "text", text: "baseline", metadata: { experimental: { instructions: [] } } }] }), /absent/)
+  mock.state.version = "2.6.5"
+  await assert.rejects(generate(event), /absent/)
   assert.equal(await mock.store.capture(session.id), undefined)
 })

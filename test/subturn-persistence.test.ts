@@ -354,7 +354,7 @@ for (const partial of [false, true]) test(`${partial ? "partial" : "full"} fork 
   const raw = activeMessages(transcriptView(target, copied))
   const ids = new Map(source.map((message, index) => [message.id, copied[index].id]))
   const policy = inheritFork(f.session, f.native, target, copied, f.policy)
-  assert.deepEqual(policy, retainPolicy(raw, f.blocks(), f.policy, ids, target.id))
+  assert.deepEqual(policy, rememberPolicy(raw, retainPolicy(raw, f.blocks(), f.policy, ids, target.id)))
   assert.equal(policy.sessionID, target.id)
   let blocks = project(raw, reload(policy))
   if (partial) {

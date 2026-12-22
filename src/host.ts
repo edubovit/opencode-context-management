@@ -11,13 +11,14 @@ export function pluginHost(ctx: PluginContext) {
   const stop = new AbortController()
   const activity = new Activity((sessionID, signal) => ctx.session.wait({ sessionID }, { signal }))
   const sessions = nativeSessions(ctx, stop.signal)
-  const helpers = ownedHelpers(ctx.session, sessions, stop.signal)
+  const models = async () => (await ctx.model.list()).data.map(modelView)
+  const helpers = ownedHelpers(ctx.session, sessions, models, stop.signal)
   const host: Host = {
     session: async id => sessionView(await sessions.nativeSession(id)),
     messages: sessions.messages,
     idle: id => activity.idle(id),
     configured: async () => !stop.signal.aborted,
-    models: async () => (await ctx.model.list()).data.map(modelView),
+    models,
     update: sessions.update,
     createJob: helpers.createJob,
     generate: helpers.generate,
@@ -33,8 +34,7 @@ export function pluginHost(ctx: PluginContext) {
     host,
     nativeSession: sessions.nativeSession,
     owns: helpers.owns,
-    manualJob: helpers.manualJob,
-    budgetFailure: helpers.budgetFailure,
+    dispatchHelper: helpers.dispatchHelper,
     moved: helpers.moved,
     deleted: helpers.deleted,
     close: async () => {

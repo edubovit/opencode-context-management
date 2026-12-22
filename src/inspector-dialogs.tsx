@@ -15,12 +15,15 @@ function modelOptions(kind: Picker, models: Model[], current?: ModelChoice) {
       .map(model => ({
         name: model.name,
         description: `${model.providerID}/${model.id}`,
-        value: { providerID: model.providerID, modelID: model.id, variant: active(model) ? current?.variant ?? "default" : "default" },
+        value: {
+          providerID: model.providerID, modelID: model.id,
+          variant: active(model) && current?.variant && !persistentMode(model, current.variant) ? current.variant : "default",
+        },
       }))
   }
   if (!current) return []
   const model = models.find(active)
-  const variants = model?.variants.map(variant => variant.id).filter(id => id !== "default" && !persistentMode(current.providerID, id)) ?? []
+  const variants = model?.variants.map(variant => variant.id).filter(id => id !== "default" && !persistentMode(model, id)) ?? []
   const defaultLabel = model?.defaultVariant && variants.includes(model.defaultVariant) ? `Default (${model.defaultVariant})` : "Default"
   return ["default", ...variants].map(variant => ({
     name: variant === "default" ? defaultLabel : variant,
@@ -44,7 +47,7 @@ export function ModelPicker(props: DialogProps & {
     if (option && !props.busy && !inputBlocked(props.api)) props.choose(option.value)
   }
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(props.api)) return
+    if (inputBlocked(props.api, key)) return
     if (!["escape", "up", "down", "return"].includes(key.name)) return
     key.preventDefault()
     if (props.busy) return
@@ -73,7 +76,7 @@ export function StrategyPicker(props: DialogProps & { current: Strategy; save(va
   const dimensions = useTerminalDimensions()
   const [index, setIndex] = createSignal(STRATEGIES.indexOf(props.current))
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(props.api)) return
+    if (inputBlocked(props.api, key)) return
     key.preventDefault()
     if (props.busy || key.ctrl || key.meta) return
     if (key.name === "escape") props.close()
@@ -97,7 +100,7 @@ export function PauseExit(props: DialogProps & { pause: Pause; exit(action: "res
     else if (action === "abort" || canResume()) props.exit(action)
   }
   useKeyboard(key => {
-    if (key.defaultPrevented || inputBlocked(props.api)) return
+    if (inputBlocked(props.api, key)) return
     key.preventDefault()
     if (key.ctrl || key.meta) return
     if (key.name === "escape" || key.name === "s") act("stay")

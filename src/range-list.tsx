@@ -34,7 +34,7 @@ export function RangeList(props: {
     return index
   }
   useKeyboard((key) => {
-    if (key.defaultPrevented || !props.focused || inputBlocked(props.api) || key.ctrl || key.meta || !props.rows.length) return
+    if (!props.focused || inputBlocked(props.api, key) || key.ctrl || key.meta || !props.rows.length) return
     const step = key.shift ? 5 : 1
     const next = key.name === "up" || key.name === "k" ? props.selectedIndex - step
       : key.name === "down" || key.name === "j" ? props.selectedIndex + step

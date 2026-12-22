@@ -1,4 +1,4 @@
-import type { SessionMessageInfo } from "@opencode/client"
+import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Autocompaction, RequestOwner } from "./autocompaction.ts"
 import { inputBudget } from "./auto-state.ts"
@@ -8,6 +8,8 @@ import { AGENT, EDIT_AGENT, type Settings } from "./config.ts"
 import { hash, historyHash } from "./fingerprint.ts"
 import { protectedMessages } from "./history.ts"
 import type { pluginHost, PluginContext } from "./host.ts"
+import { requireHelperInput } from "./host-response.ts"
+import { atLeast26 } from "./host-version.ts"
 import { readPolicy, type Policy } from "./ledger.ts"
 import { requireNoUndo, type Envelope } from "./model.ts"
 import { transcriptView } from "./normalize.ts"
@@ -27,8 +29,8 @@ function isolateHelper(event: SessionContext) {
   })
 }
 
-// Code Mode's history-free llm() sends a single transient prompt, optionally
-// with inline files and its own system text. There is no stored range to edit.
+// Before 2.6.5 Code Mode's history-free llm() could reach generate.
+// Newer hosts always include session history in this hook.
 function standalonePrompt(event: SessionContext) {
   const [message] = event.messages
   return event.messages.length === 1 && message.role === "user" && message.id === undefined && message.metadata === undefined &&
@@ -112,23 +114,31 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
     const policy = readPolicy(current)
     const helper = [AGENT, EDIT_AGENT].includes(event.agent) && current.metadata?.context_manager_job === true
     if (helper) isolateHelper(event)
-    if (!owner && (!policy.operations.length || standalonePrompt(event))) return
-    const native = await ctx.session.context({ sessionID })
-    const raw = transcriptView(current, native, event.model)
-    owner?.check()
-    if (!owner || (helper && adapter.manualJob(sessionID))) {
-      const target = policy.operations.length && native.some(message => message.type === "assistant" && message.credentialID &&
-        message.content.some(part => part.type === "reasoning" && !part.text && part.native))
-        ? await replayTarget(ctx, event.model) : event.model
-      owner?.check()
-      event.messages = projectRequest(native, raw, event.messages, policy, target)
-      return
-    }
-
-    const route = await requestRoute(ctx, event, current, config, native, policy.epoch).catch(error => {
-      if (helper && error instanceof Error) adapter.budgetFailure(sessionID, error.message)
-      throw error
+    if (!owner && (!policy.operations.length || (!atLeast26(ctx.app.version, 5) && standalonePrompt(event)))) return
+    if (owner && helper) return adapter.dispatchHelper(sessionID, async (promptID, trigger) => {
+      if (policy.operations.length) throw new Error("Summary helper history was edited")
+      const native = await ctx.session.context({ sessionID })
+      owner.check()
+      requireHelperInput(native, event.messages, promptID)
+      if (trigger === "manual") return
+      await budgetRequest(event, owner, current, policy, native, true)
     })
+    const native = await ctx.session.context({ sessionID })
+    owner?.check()
+    if (owner) return budgetRequest(event, owner, current, policy, native, false)
+    const target = native.some(message => message.type === "assistant" && message.credentialID &&
+      message.content.some(part => part.type === "reasoning" && !part.text && part.native))
+      ? await replayTarget(ctx, event.model) : event.model
+    event.messages = projectRequest(native, transcriptView(current, native, event.model, policy), event.messages, policy, target)
+  }
+
+  async function budgetRequest(
+    event: SessionContext, owner: RequestOwner, current: SessionInfo,
+    policy: Policy, native: SessionMessageInfo[], helper: boolean,
+  ) {
+    const { sessionID } = event
+    const raw = transcriptView(current, native, event.model, policy)
+    const route = await requestRoute(ctx, event, current, config, native, policy.epoch)
     owner.check()
     // A stopped predecessor may already have admitted an artifact write.
     await writes.get(sessionID)?.catch(() => {})
@@ -145,11 +155,8 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
     if (helper) {
       const { inputLimit } = limits
       const { tokens } = estimate(policy)
-      if (tokens > inputLimit) {
-        const message = `Summary request budget ${tokens} exceeds helper input capacity ${inputLimit}; choose a larger model or prune first`
-        adapter.budgetFailure(sessionID, message)
-        throw new Error(message)
-      }
+      if (tokens > inputLimit)
+        throw new Error(`Summary request budget ${tokens} exceeds helper input capacity ${inputLimit}; choose a larger model or prune first`)
     } else {
       await persist(sessionID, owner, () => store.saveCapture(capture(event, measure(policy), limits)))
       owner.check()

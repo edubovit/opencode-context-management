@@ -32,7 +32,7 @@ export function blockMessages(blocks: Block[]) {
   return blocks.flatMap(block => block.messages)
 }
 
-// Only automation tasks have both the synthetic native kind and a normalized user role.
+// Scheduled tasks and goal kickoffs keep their native synthetic kind.
 export function isTurnPrompt(info?: Envelope["info"]) {
   return info?.role === "user" && (info.kind === "user" || info.kind === "synthetic")
 }

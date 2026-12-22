@@ -19,9 +19,13 @@ export class SummaryEditor {
       await this.owner.checkSnapshot(this.view)
       if (this.cleanupNeeded) { await this.worker.discard(); this.cleanupNeeded = false }
       this.check()
+      // An interrupted prompt can remain queued. Never wake that dialogue
+      // with a retry; the last usable draft is already held here.
+      this.cleanupNeeded = true
       const text = await this.worker.rewrite(this.text, instruction, model)
       this.check()
       this.draft = text
+      this.cleanupNeeded = false
     })
   }
 

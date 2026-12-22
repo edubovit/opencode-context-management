@@ -89,9 +89,9 @@ export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
     if (copied.length && hash(native.slice(0, copied.length)) !== hash(copied))
       throw new Error("Fork history changed before context initialization; reopen it")
     const current = await currentForWrite(target, "fork initialization")
-    const raw = transcriptView(current, native)
+    const raw = transcriptView(current, native, current.model, mapped)
     validateNativePolicy(native, raw, mapped)
-    return persist(current, "fork initialization", rememberPolicy(raw, mapped), { strategy: strategy(current) })
+    return persist(current, "fork initialization", mapped, { strategy: strategy(current) })
   }
 
   async function reconcile(session: SessionInfo, before: Policy, next: Policy) {
@@ -127,7 +127,7 @@ export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
 
     const before = readPolicy(session)
     const native = await ctx.session.context({ sessionID })
-    const raw = transcriptView(session, native)
+    const raw = transcriptView(session, native, session.model, before)
     let next = session.revert ? before : revertPolicy(raw, before)
     const missingTimes = !next.sources || next.sources.some(source => source.created === undefined)
     if (missingTimes && (next.operations.length || next.turnEnds?.length)) next = rememberPolicy(raw, next)

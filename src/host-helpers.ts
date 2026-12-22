@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { isSessionNotFoundError } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
 import { AGENT, EDIT_AGENT } from "./config.ts"
@@ -6,7 +7,7 @@ import { helperResponse } from "./host-response.ts"
 import type { nativeSessions } from "./host-sessions.ts"
 import { requireHelperModel } from "./model.ts"
 
-type HelperRequest = { cancelled: boolean; budgetError?: string; stop: AbortController }
+type HelperRequest = { promptID: string; cancelled: boolean; failure?: string; stop: AbortController }
 type HelperJob = {
   owner: string
   purpose: HelperPurpose
@@ -21,7 +22,7 @@ function retire(job: HelperJob) {
   job.request?.stop.abort(new Error("Summary cancelled"))
 }
 
-export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnType<typeof nativeSessions>, signal: AbortSignal) {
+export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnType<typeof nativeSessions>, models: Host["models"], signal: AbortSignal) {
   const jobs = new Map<string, HelperJob>()
   const creating = new Map<Promise<string>, HelperJob>()
 
@@ -91,26 +92,32 @@ export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnTyp
     if (signal.aborted || job?.phase !== "ready" || job.purpose !== purpose)
       throw new Error("Summary helper is not owned by this plugin generation")
     if (job.request) throw new Error("Summary helper already has a pending request")
-    requireHelperModel(choice)
-    // An ordinary abort still waits for idle before reuse. Retirement or unload ends the wait.
-    const request: HelperRequest = { cancelled: false, stop: new AbortController() }
+    // The primary hook can run before prompt() returns. Bind it to this
+    // admission before handing the input to the durable inbox.
+    const request: HelperRequest = { promptID: `msg_${randomUUID().replaceAll("-", "")}`, cancelled: false, stop: new AbortController() }
     const lifetime = AbortSignal.any([signal, request.stop.signal])
     job.request = request
     const check = () => {
       lifetime.throwIfAborted()
       if (request.cancelled) throw new Error("Summary cancelled")
-      if (request.budgetError) throw new Error(request.budgetError)
+      if (request.failure) throw new Error(request.failure)
     }
     try {
       const helper = await sessions.nativeSession(id)
       check()
       if (helper.time.archived === undefined) throw new Error("Summary helper is no longer archived")
+      // Recheck the live server catalog even for callers bypassing the controller.
+      if (choice.variant === "persistent") {
+        const catalog = await models()
+        check()
+        requireHelperModel(choice, catalog)
+      }
       const model = { providerID: choice.providerID, id: choice.modelID, variant: choice.variant ?? "default" }
       await api.switchModel({ sessionID: id, model })
       check()
       await sessions.checkOwner(job.owner)
       check()
-      const admitted = await api.prompt({ sessionID: id, text })
+      await api.prompt({ sessionID: id, id: request.promptID, text })
       // An interrupt issued during admission may have arrived before the prompt.
       lifetime.throwIfAborted()
       if (request.cancelled) await api.interrupt({ sessionID: id, resume: false })
@@ -120,7 +127,7 @@ export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnTyp
       check()
       const messages = await api.context({ sessionID: id })
       check()
-      return helperResponse(messages, admitted.id, current.outcome)
+      return helperResponse(messages, request.promptID, current.outcome)
     } finally { delete job.request }
   }
 
@@ -135,13 +142,21 @@ export function ownedHelpers(api: Plugin.Context["session"], sessions: ReturnTyp
       const job = jobs.get(id)
       return job?.owner === owner && (forRemoval || job.phase === "ready")
     },
-    manualJob(id: string) {
+    async dispatchHelper(id: string, run: (promptID: string, trigger: HelperTrigger) => Promise<void>) {
       const job = jobs.get(id)
-      return job?.trigger === "manual" && job.phase === "ready"
-    },
-    budgetFailure(id: string, message: string) {
-      const request = jobs.get(id)?.request
-      if (request) request.budgetError = message
+      const request = job?.request
+      if (job?.phase !== "ready" || !request || request.cancelled) throw new Error("No live request owns this summary helper")
+      if (request.failure) throw new Error(request.failure)
+      try {
+        await run(request.promptID, job.trigger)
+        if (job.request !== request || request.cancelled || request.stop.signal.aborted || signal.aborted)
+          throw new Error("Summary cancelled before dispatch")
+      } catch (error) {
+        // A veto must reach the waiting caller even if Core stores a generic
+        // execution failure. Never assign a late failure to a newer prompt.
+        if (error instanceof Error) request.failure = error.message
+        throw error
+      }
     },
     moved: removeOwned,
     async deleted(id: string) {
