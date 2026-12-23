@@ -3,6 +3,8 @@ import type { Autocompaction } from "./autocompaction.ts"
 import { KEY, VERSION, type Settings } from "./config.ts"
 import { Controller } from "./controller.ts"
 import { hash } from "./fingerprint.ts"
+import { loadInspection, projectInspection } from "./inspection.ts"
+import type { SessionSnapshot } from "./host-contract.ts"
 import type { pluginHost, PluginContext } from "./host.ts"
 import { readPolicy } from "./ledger.ts"
 import { requireNoUndo } from "./model.ts"
@@ -30,22 +32,15 @@ export async function registerControl(
   ctx: PluginContext, adapter: ReturnType<typeof pluginHost>, auto: Autocompaction,
   config: Settings, store: Storage, progress: LiveProgress, signal: AbortSignal,
 ) {
-  const { host } = adapter
-  async function requireSession(sessionID: string) {
-    signal.throwIfAborted()
-    const current = await adapter.nativeSession(sessionID)
-    signal.throwIfAborted()
-    readPolicy(current)
-    return current
-  }
+  const { host, metadataSession } = adapter
   async function eligible(sessionID: string) {
-    const current = await requireSession(sessionID)
+    const current = await metadataSession(sessionID)
     requireNoUndo(current)
     const { pause } = await auto.state(sessionID, sessionView(current))
     return pause ? pause.phase === "manual" : host.idle(sessionID)
   }
   async function ownJob(sessionID: string, jobID: string, forRemoval = false) {
-    await requireSession(sessionID)
+    await metadataSession(sessionID)
     if (!adapter.owns(jobID, sessionID, forRemoval)) throw new Error("Helper does not belong to this session or plugin generation")
   }
   async function remove(jobID: string) {
@@ -61,20 +56,48 @@ export async function registerControl(
     if (current.location.directory !== ctx.location.directory) throw new Error("Session location changed; reopen the observer")
     return current
   }
+  async function observe(sessionID: string, call: Call) {
+    const current = await observeSession(sessionID)
+    if (current.metadata?.context_manager_job) throw new Error("Internal compaction helpers are not subagents")
+    readPolicy(current)
+    const [native, models, runtime, idle] = await Promise.all([
+      ctx.session.context({ sessionID }), host.models(), store.capture(sessionID), host.idle(sessionID),
+    ])
+    const latest = await observeSession(sessionID)
+    const identity = (value: typeof latest) => hash({ policy: value.metadata?.[KEY], revert: value.revert, location: value.location })
+    if (identity(current) !== identity(latest)) throw new Error("Context changed during observation; refresh for the latest snapshot")
+    call.signal.throwIfAborted()
+    const session = sessionView(latest)
+    return { session, messages: transcriptView(latest, native), models, runtime, idle, auto: auto.observe(session) }
+  }
+  async function inspect(sessionID: string) {
+    const [session, messages, models, runtime] = await Promise.all([
+      host.session(sessionID), host.messages(sessionID), host.models(), store.capture(sessionID),
+    ])
+    const state = await auto.state(sessionID, session)
+    return { session, messages, models, runtime, auto: state }
+  }
+  const response = { version: VERSION, settings: config }
+  // Fast paths that bypass a new view still belong to the same inspector.
+  const settingsHash = hash(config)
+  function compatible(input: { version?: string; settingsHash?: string }) {
+    if (input.version !== undefined && input.version !== VERSION)
+      throw new Error("Server/TUI plugin versions differ. Reload the plugin and reconnect the terminal.")
+    if (input.settingsHash !== undefined && input.settingsHash !== settingsHash)
+      throw new Error("Context manager settings changed. Reopen the inspector.")
+  }
+  function display(snapshot: SessionSnapshot) {
+    return { ...response, view: projectInspection(loadInspection(snapshot, config)) }
+  }
   const rpc = await ctx.rpc.register(ContextManager, {
-    observe: ({ sessionID }, call) => respond(call, async () => {
-      const current = await observeSession(sessionID)
-      if (current.metadata?.context_manager_job) throw new Error("Internal compaction helpers are not subagents")
-      readPolicy(current)
-      const [native, models, runtime, idle] = await Promise.all([
-        ctx.session.context({ sessionID }), host.models(), store.capture(sessionID), host.idle(sessionID),
-      ])
-      const latest = await observeSession(sessionID)
-      const identity = (value: typeof latest) => hash({ policy: value.metadata?.[KEY], revert: value.revert, location: value.location })
-      if (identity(current) !== identity(latest)) throw new Error("Context changed during observation; refresh for the latest snapshot")
-      call.signal.throwIfAborted()
-      const session = sessionView(latest)
-      return { version: VERSION, settings: config, session, messages: transcriptView(latest, native), models, runtime, idle, auto: auto.observe(session) }
+    observe: ({ sessionID }, call) => respond(call, async () => ({ ...response, ...await observe(sessionID, call) })),
+    inspect: ({ sessionID }, call) => respond(call, async () => ({ ...response, ...await inspect(sessionID) })),
+    observeView: ({ sessionID }, call) => respond(call, async () => display(await observe(sessionID, call))),
+    inspectView: ({ sessionID }, call) => respond(call, async () => display(await inspect(sessionID))),
+    models: (input, call) => respond(call, async () => {
+      compatible(input)
+      await observeSession(input.sessionID)
+      return host.models()
     }),
     children: ({ sessionID, cursor }, call) => respond(call, async () => {
       const parent = await observeSession(sessionID)
@@ -95,24 +118,16 @@ export async function registerControl(
       call.signal.throwIfAborted()
       return { version: VERSION, title: parent.title ?? parent.id, items, ...(page.data.length === limit && page.cursor.next ? { next: page.cursor.next } : {}) }
     }),
-    inspect: ({ sessionID }, call) => respond(call, async () => {
-      const [current, messages, models, runtime] = await Promise.all([
-        requireSession(sessionID), host.messages(sessionID), host.models(), store.capture(sessionID),
-      ])
-      const session = sessionView(current)
-      const state = await auto.state(sessionID, session)
-      return { version: VERSION, settings: config, session, messages, models, runtime, auto: state }
-    }),
     idle: ({ sessionID }, call) => respond(call, () => eligible(sessionID)),
-    state: ({ sessionID }, call) => respond(call, async () => auto.state(sessionID, sessionView(await requireSession(sessionID)))),
+    state: ({ sessionID }, call) => respond(call, async () => auto.state(sessionID, sessionView(await metadataSession(sessionID)))),
     commit: ({ sessionID, policy, expected }, call) => respond(call, async () => {
-      await requireSession(sessionID)
+      await metadataSession(sessionID)
       await auto.commit(sessionID, { [KEY]: policy }, expected, () => call.signal.throwIfAborted())
       await rpc.events.emit("changed", { sessionID })
       return null
     }),
     command: ({ sessionID, command }, call) => respond(call, async () => {
-      await requireSession(sessionID)
+      await metadataSession(sessionID)
       call.signal.throwIfAborted()
       const state = await auto.command(sessionID, command, () => call.signal.throwIfAborted())
       await rpc.events.emit("changed", { sessionID })
@@ -174,9 +189,10 @@ export async function registerControl(
       await remove(jobID)
       return null
     }),
-    dump: ({ sessionID }, call) => respond(call, async () => {
-      await requireSession(sessionID)
-      return new Controller(host, sessionID, config, store).dump(ctx.app.version)
+    dump: (input, call) => respond(call, async () => {
+      compatible(input)
+      await metadataSession(input.sessionID)
+      return new Controller(host, input.sessionID, config, store).dump(ctx.app.version)
     }),
   })
   return rpc

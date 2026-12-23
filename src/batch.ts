@@ -1,4 +1,4 @@
-import { Controller, type Draft, type Loaded } from "./controller.ts"
+import { Controller, type Draft, type View } from "./controller.ts"
 import { requireNoUndo, type ModelChoice } from "./model.ts"
 import { resolveRanges } from "./ranges.ts"
 import type { Isolation } from "./compaction.ts"
@@ -15,7 +15,7 @@ export type BatchEntry = {
 
 export class SummaryBatch {
   entries: BatchEntry[] = []
-  private frozen?: Loaded
+  private frozen?: View
   private mode: "compact" | "brief" = "compact"
   private isolation: Isolation = "off"
   private task?: Promise<unknown>
@@ -57,7 +57,7 @@ export class SummaryBatch {
         await this.clear()
       }
       await this.owner.requireIdle()
-      const frozen = structuredClone(await this.owner.load())
+      const frozen = structuredClone(await this.owner.view())
       requireNoUndo(frozen.session)
       const selected = resolveRanges(frozen.blocks, ranges)
       const choice = override ?? this.owner.defaultModel(frozen)

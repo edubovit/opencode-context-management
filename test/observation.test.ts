@@ -4,7 +4,11 @@ import { rpcCall as call, serverFixture as setup } from "./server-fixture.ts"
 import { Autocompaction } from "../src/autocompaction.ts"
 import { KEY, settings, VERSION } from "../src/config.ts"
 import { AUTO_KEY } from "../src/auto-state.ts"
-import { emptyPolicy, hash } from "../src/context.ts"
+import { activeMessages, append, blockMessages, emptyPolicy, hash, historyHash, operation, project, readPolicy, splitOperation } from "../src/context.ts"
+import { rememberPolicy } from "../src/revert.ts"
+import { transcriptView } from "../src/normalize.ts"
+import { turnIndex, toolStatus } from "../src/status.ts"
+import { FALLBACK_BASIS } from "../src/tokens.ts"
 import { nativeFixture, nativeSession } from "./native-fixtures.ts"
 import { remoteHost } from "../src/control.ts"
 import { Controller } from "../src/controller.ts"
@@ -144,4 +148,131 @@ test("read-only remote coalesces snapshots and rejects every mutation without RP
   assert.deepEqual(calls, ["observe"])
   assert.deepEqual(mock.state.created, [])
   assert.deepEqual(mock.state.interrupted, [])
+})
+
+test("the projected observer stays passive and uses the retained turn index during staged undo", async t => {
+  const { mock, calls, controller, remote } = await connected(t, true)
+  const session = mock.sessions.get("ses_native")!
+  session.revert = { messageID: "msg_u2" }
+  session.parentID = "ses_parent"
+  const initial = hash(session)
+  t.mock.method(Autocompaction.prototype, "state", async () => { throw new Error("Cannot validate a gate") })
+  const update = t.mock.method(mock.context.session, "update")
+  const [a, b] = await Promise.all([controller.view(), controller.view()])
+  assert.equal(a, b)
+  assert.ok("sourceTurns" in a)
+  assert.equal(a.idle, true)
+  assert.equal(a.blocks.length, 2)
+  assert.deepEqual(a.sourceTurns, [...turnIndex(activeMessages(transcriptView(session, mock.messages.get(session.id)!), session.revert))])
+  await assert.rejects(controller.deleteRanges([a.blocks[0].sourceIDs]), /read-only/)
+  await assert.rejects(controller.dump("fixture"), /read-only/)
+  assert.deepEqual(calls, ["observeView"])
+  assert.equal(hash(session), initial)
+  assert.equal(update.mock.callCount(), 0)
+  await remote.close()
+})
+
+test("projected inspection keeps summarized and pruned attachments server-side and restores exact originals", async t => {
+  const { mock, calls, controller, remote } = await connected(t, false)
+  const session = mock.sessions.get("ses_native")!
+  const native = mock.messages.get(session.id)!
+  for (const m of native) if (m.type === "assistant" && m.id !== "msg_a2") {
+    const tool = m.content.find(p => p.type === "tool")!
+    assert.ok(tool.state.status === "completed")
+    tool.state.content.push({ type: "file", mime: "image/png", uri: `data:image/png;base64,${"YWJj".repeat(30000)}` })
+  }
+  const original = hash(native)
+  const raw = transcriptView(session, native)
+  const empty = emptyPolicy(session.id)
+  const [first, second] = project(activeMessages(raw), empty)
+  const policy = append(append(empty, { ...operation("compact", [first]), summary: "Earlier result" }), operation("tool-prune-all", [second]))
+  session.metadata = { [KEY]: rememberPolicy(raw, policy), unrelated: "Keep locally" }
+  const reads = t.mock.method(mock.context.session, "context")
+  const view = await controller.view()
+  assert.ok("sourceTurns" in view)
+  assert.equal(reads.mock.callCount(), 1)
+  assert.equal(view.fingerprint, historyHash(raw))
+  assert.deepEqual(view.sourceTurns, [...turnIndex(activeMessages(raw))])
+  assert.doesNotMatch(JSON.stringify(view), /data:image|HEAD_0|HEAD_1|Keep locally|"previous"|"pruning"|"segments"/)
+  const full = await controller.load()
+  assert.deepEqual(blockMessages(view.blocks), JSON.parse(JSON.stringify(blockMessages(full.blocks))))
+  assert.deepEqual(view.policy, full.policy)
+  assert.deepEqual(toolStatus(view.blocks, view.pruneRule), toolStatus(full.blocks, full.pruneRule))
+  assert.deepEqual(controller.defaultModel(view), controller.defaultModel(full))
+  const n = reads.mock.callCount()
+  calls.length = 0
+  await remote.host.auto!.state(session.id)
+  await controller.requireIdle()
+  await remote.host.models()
+  assert.equal(reads.mock.callCount(), n)
+  await controller.deleteRanges([view.blocks[2].sourceIDs])
+  assert.equal(reads.mock.callCount() - n, 4, "one view and independent server admission, recheck and persistence reads")
+  assert.deepEqual(calls, ["state", "idle", "models", "idle", "inspectView", "commit"])
+  await controller.restoreRanges(view.blocks.map(b => b.sourceIDs))
+  const after = await controller.view()
+  assert.equal(after.fingerprint, view.fingerprint)
+  assert.deepEqual(blockMessages(after.blocks), JSON.parse(JSON.stringify(activeMessages(raw))))
+  assert.equal(hash(native), original)
+  assert.equal(session.metadata.unrelated, "Keep locally")
+  await remote.close()
+})
+
+test("projected merged siblings retain distinct top pruning targets without transporting layer bodies", async t => {
+  const { mock, controller, remote } = await connected(t, false)
+  const session = mock.sessions.get("ses_native")!
+  const native = mock.messages.get(session.id)!.filter(m => m.type === "assistant" || m.id === "msg_u0")
+  mock.messages.set(session.id, native)
+  const raw = transcriptView(session, native)
+  let policy = emptyPolicy(session.id)
+  const blocks = () => project(raw, policy)
+  const split = splitOperation(blocks()[0], 3, FALLBACK_BASIS, { minSplitTokens: 2, minTokens: 1 })
+  policy = append(policy, split.operation)
+  policy = append(policy, operation("prune-reason", [blocks()[0]]))
+  const earlier = blockMessages(blocks())
+  for (const index of [0, 2]) policy = append(policy, operation("tool-prune-all", [blocks()[index]]))
+  policy = append(policy, { ...operation("partition", blocks()), cuts: [] })
+  session.metadata = { [KEY]: rememberPolicy(raw, policy) }
+  const view = await controller.view()
+  assert.equal(view.blocks.length, 1)
+  assert.equal(view.blocks[0].restorePruning?.length, 2)
+  assert.doesNotMatch(JSON.stringify(view), /HEAD_0|HEAD_2|"previous"|"pruning"|"segments"/)
+  const ids = [view.blocks[0].sourceIDs]
+  await controller.restoreRanges(ids)
+  assert.deepEqual(blockMessages((await controller.view()).blocks), JSON.parse(JSON.stringify(earlier)))
+  await controller.restoreRanges(ids)
+  assert.deepEqual(blockMessages((await controller.view()).blocks), JSON.parse(JSON.stringify(raw)))
+  await remote.close()
+})
+
+test("mutating an unselected source after a projected preview prevents commit", async t => {
+  const { mock, controller, remote } = await connected(t, false)
+  const session = mock.sessions.get("ses_native")!
+  const update = remote.host.update
+  const native = mock.messages.get(session.id)!
+  const user = native.findLast(m => m.type === "user")!
+  remote.host.update = async (...args) => {
+    user.text = "Changed before RPC"
+    await update(...args)
+  }
+  const { blocks } = await controller.view()
+  await assert.rejects(controller.deleteRanges([blocks[0].sourceIDs]), /changed/)
+  assert.equal(readPolicy(session).revision, 0)
+  await remote.close()
+})
+
+test("lightweight catalog and dump calls refuse version or settings drift before reading history", async t => {
+  const { mock, controller, remote } = await connected(t, false)
+  await controller.view()
+  const reads = t.mock.method(mock.context.session, "context")
+  const write = t.mock.method(mock.store, "write")
+  for (const method of [mock.rpc.models, mock.rpc.dump]) {
+    await assert.rejects(method({ sessionID: "ses_native", version: "older" }, call), /versions differ/)
+    await assert.rejects(method({ sessionID: "ses_native", settingsHash: "older" }, call), /settings changed/)
+  }
+  assert.equal(reads.mock.callCount(), 0)
+  assert.equal(write.mock.callCount(), 0)
+  await controller.dump("fixture")
+  assert.equal(reads.mock.callCount(), 1)
+  assert.equal(write.mock.callCount(), 1)
+  await remote.close()
 })

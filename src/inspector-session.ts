@@ -1,13 +1,13 @@
 import { batch, createSignal, onCleanup, onMount } from "solid-js"
 import type { AutoCommand, AutoState } from "./auto-state.ts"
-import type { Controller, Loaded } from "./controller.ts"
+import type { Controller, View } from "./controller.ts"
 import type { ModelChoice } from "./model.ts"
 import { anchorRanges, type Selection } from "./ranges.ts"
 
-export function createInspectorSession(controller: Controller, back: () => void, reading: () => boolean, takeInitial?: () => Loaded | undefined) {
+export function createInspectorSession(controller: Controller, back: () => void, reading: () => boolean, takeInitial?: () => View | undefined) {
   const { host, sessionID } = controller
   const readOnly = !!host.readOnly
-  const [loaded, setLoaded] = createSignal<Loaded>()
+  const [loaded, setLoaded] = createSignal<View>()
   const [updated, setUpdated] = createSignal<number>()
   const [auto, setAuto] = createSignal<AutoState>({ strategy: "AUTO_PER_TURN" })
   const [choice, setChoice] = createSignal<ModelChoice>()
@@ -23,7 +23,7 @@ export function createInspectorSession(controller: Controller, back: () => void,
   const ready = () => notify(readOnly ? "Read-only · refreshes every 2s. Readers hold a snapshot." : "Ready.")
 
   // Capture the current endpoints *after* a background read: the user can move while it runs.
-  function showSnapshot(next: Loaded, anchors: string[][] | "current") {
+  function showSnapshot(next: View, anchors: string[][] | "current") {
     const { ranges, anchor } = selection()
     const ids = anchors === "current"
       ? ranges.map(range => blocks().slice(range.start, range.end + 1).flatMap(block => block.sourceIDs))
@@ -47,7 +47,7 @@ export function createInspectorSession(controller: Controller, back: () => void,
 
   function refresh(anchors: string[][] | "current" = readOnly ? "current" : []) {
     if (closed) return Promise.resolve()
-    refreshing ??= controller.load().then(next => {
+    refreshing ??= controller.view().then(next => {
       if (closed) return
       showSnapshot(next, anchors)
       ready()

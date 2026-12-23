@@ -1,7 +1,7 @@
 import { Message, TextPart, type AssistantMessage, type ToolResultPart } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
-import { hash, activeMessages, project, replacement, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
+import { hash, activeMessages, project, replacement, type Block, type Envelope, type Observer, type Operation, type Policy } from "./context.ts"
 import { pruneResult } from "./tool-result.ts"
 import { omittedContent, retainsReasoning, type ReplayTarget } from "./normalize.ts"
 import { isTaskInput } from "./history.ts"
@@ -242,9 +242,12 @@ function pruneEntries(entries: Entry[], op: Operation, sources: Set<string>, too
 }
 
 export function validateNativePolicy(native: readonly SessionMessageInfo[], raw: Envelope[], policy: Policy) {
+  project(activeMessages(raw), policy, nativeValidation(native))
+}
+
+export function nativeValidation(native: readonly SessionMessageInfo[]): Observer {
   const source = new Map(native.map((message) => [message.id, message]))
-  const active = activeMessages(raw)
-  project(active, policy, (op, selected) => {
+  return (op, selected) => {
     if (op.mode === "partition") return
     for (const block of selected) {
       if (block.kind !== "turn") continue
@@ -259,5 +262,5 @@ export function validateNativePolicy(native: readonly SessionMessageInfo[], raw:
           throw new Error("Opaque provider-executed results cannot be pruned; summarize or delete the complete calls with reasoning")
       }
     }
-  })
+  }
 }

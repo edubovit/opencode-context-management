@@ -3,9 +3,8 @@ import type { OpenCodeClient } from "@opencode/client"
 import { useKeyboard } from "@opentui/solid"
 import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import { settings } from "./config.ts"
-import { hash } from "./fingerprint.ts"
 import { remoteHost } from "./control.ts"
-import { Controller, type Loaded } from "./controller.ts"
+import { Controller, type View } from "./controller.ts"
 import { Inspector } from "./inspector.tsx"
 import { inputBlocked, type InspectorUI } from "./ui.ts"
 
@@ -23,7 +22,7 @@ export function InspectorRoute(props: Route) {
   const [controller, setController] = createSignal<Controller>()
   const [error, setError] = createSignal("")
   let remote: Remote | undefined
-  let initial: Loaded | undefined
+  let initial: View | undefined
   let loading = false
   let closed = false
 
@@ -35,17 +34,10 @@ export function InspectorRoute(props: Route) {
       if (!sessionID) throw new Error("Open a session first")
       remote ??= remoteHost(() => props.client, sessionID, props.readOnly)
       remotes?.add(remote)
-      const snapshot = await remote.load()
+      const snapshot = await remote.view()
       if (closed) return
-      const { host, load, artifacts } = remote
-      const signature = hash(snapshot.settings)
-      const inspect = async () => {
-        const next = await load()
-        if (hash(next.settings) !== signature) throw new Error("Context manager settings changed. Reopen the inspector.")
-        return next
-      }
-      const current = new Controller({ ...host, inspect }, sessionID, settings(snapshot.settings), artifacts)
-      initial = current.fromSnapshot(snapshot)
+      const current = new Controller(remote.host, sessionID, settings(snapshot.settings), remote.artifacts)
+      initial = snapshot.view
       setController(current)
     } catch (error) {
       if (!closed) setError(error instanceof Error ? error.message : String(error))

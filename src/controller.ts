@@ -1,22 +1,20 @@
-import { effectiveMessages, requireHelperModel, requireNoUndo, summaryModel, type Model, type ModelChoice, type Session } from "./model.ts"
+import { effectiveMessages, requireHelperModel, requireNoUndo, summaryModel, type Model, type ModelChoice } from "./model.ts"
 import { KEY, type Settings } from "./config.ts"
-import { Replay, blockMessages, hash, historyHash, activeMessages, operation, project, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
+import { Replay, blockMessages, hash, historyHash, activeMessages, operation, replacement, readPolicy, summaryRangeStart, splitOperation, validatePartition, type Block, type Envelope, type Operation, type Policy } from "./context.ts"
 import { requireSiblings } from "./operations.ts"
 import { pruneBlocks } from "./pruning.ts"
 import { validatePruning, type Isolation, type Pruning } from "./compaction.ts"
 import { generateSummary, inputEstimate, summaryEditPrompt, SUMMARIZER_SYSTEM, type SummaryReview } from "./summarize.ts"
-import type { Artifacts, RuntimeCapture } from "./storage.ts"
+import type { Artifacts } from "./storage.ts"
 import { snapshot } from "./snapshot.ts"
-import { bindPruneRule, type PruneRule } from "./text.ts"
+import { loadInspection, mainTokenizer, sessionModel, type Loaded, type View } from "./inspection.ts"
 import { tokenBasis, type TokenBasis } from "./tokens.ts"
-import { lastReportedUsage } from "./metrics.ts"
 import { resolveRanges } from "./ranges.ts"
-import { revertPolicy } from "./revert.ts"
-import { inputBudget, type AutoState, type Expected } from "./auto-state.ts"
+import { inputBudget, type Expected } from "./auto-state.ts"
 import { summaryProgress } from "./summary-progress.ts"
 import type { HelperPurpose, HelperTrigger, Host, SessionSnapshot } from "./host-contract.ts"
 
-export type Loaded = { session: Session; raw: Envelope[]; policy: Policy; blocks: Block[]; fingerprint: string; runtime?: RuntimeCapture; models: Model[]; tokenizer: TokenBasis; pruneRule: PruneRule; usage?: ReturnType<typeof lastReportedUsage>; auto?: AutoState; idle?: boolean }
+export type { Loaded, View } from "./inspection.ts"
 export type Draft = Expected & { operation: Operation; attempts: number; model: ModelChoice; jobID: string }
 export type SummaryView = { id: string; text: string; block: Block; revision: number; fingerprint: string; tokenizer: TokenBasis }
 export type RestorePlan = Expected & { operations: Operation[] }
@@ -44,20 +42,12 @@ export class Controller {
     return this.fromSnapshot(await this.inspect())
   }
 
-  fromSnapshot({ session, messages: raw, runtime, models, auto, idle }: SessionSnapshot): Loaded {
-    const saved = readPolicy(session)
-    const policy = session.revert ? revertPolicy(raw, saved, session.revert.messageID) : saved
-    const tokenizer = auto?.pause?.tokenizer ?? this.mainTokenizer(session, raw, models)
-    return {
-      session, raw, policy, blocks: project(activeMessages(raw, session.revert), policy), fingerprint: historyHash(raw),
-      runtime, models, tokenizer, pruneRule: bindPruneRule(this.config.prune, tokenizer), usage: lastReportedUsage(raw), auto, idle,
-    }
+  fromSnapshot(snapshot: SessionSnapshot): Loaded {
+    return loadInspection(snapshot, this.config)
   }
 
-  private mainTokenizer(session: Session, raw: Envelope[], models: Model[]) {
-    const choice = sessionModel(session, raw, models)
-    const model = models.find(model => model.id === choice?.modelID && model.providerID === choice.providerID)
-    return tokenBasis(choice, model, this.config.tokenizer)
+  view(): Promise<View> {
+    return this.host.view?.() ?? this.load()
   }
 
   async requireIdle() {
@@ -74,31 +64,31 @@ export class Controller {
   private async selection(ranges: string[][], structural = false) {
     const check = this.writeGuard()
     await this.requireIdle()
-    const loaded = await this.load()
+    const loaded = await this.view()
     check()
     requireNoUndo(loaded.session)
     const groups = resolveRanges(loaded.blocks, ranges)
     if (!structural) this.requireUnprotected(loaded, ranges.flat())
-    return { groups, loaded, expected: { revision: loaded.policy.revision, fingerprint: loaded.fingerprint } }
+    return { groups, loaded, check }
   }
 
   async splitTurn(ids: string[], requested: number): Promise<number> {
-    const { groups: [selected], loaded, expected } = await this.selection([ids], true)
+    const { groups: [selected], loaded, check } = await this.selection([ids], true)
     if (selected.length !== 1) throw new Error("Select exactly one ordinary turn or subturn to split")
     const result = splitOperation(selected[0], requested, loaded.tokenizer, this.config.subturns)
-    await this.applyOperations([result.operation], expected)
+    await this.apply(loaded, [result.operation], check)
     return result.parts
   }
 
   async mergeSubturns(ids: string[]): Promise<void> {
-    const { groups: [selected], loaded, expected } = await this.selection([ids], true)
+    const { groups: [selected], loaded, check } = await this.selection([ids], true)
     requireSiblings(selected)
-    await this.applyOperations([{ ...operation("partition", selected, undefined, loaded.tokenizer), cuts: [] }], expected)
+    await this.apply(loaded, [{ ...operation("partition", selected, undefined, loaded.tokenizer), cuts: [] }], check)
   }
 
   async pruneRanges(ranges: string[][], options: Pruning = { reasoning: false, tools: "large" }) {
     validatePruning(options)
-    const { groups, loaded, expected } = await this.selection(ranges)
+    const { groups, loaded, check } = await this.selection(ranges)
     const mode = options.tools === "large" ? "tool-prune" : options.tools === "all" ? "tool-prune-all" : options.tools === "delete" ? "tool-delete" : "prune-reason"
     const visibleHash = (blocks: Block[]) => historyHash(effectiveMessages(blockMessages(blocks)))
     // Ranges are disjoint. Check each local edit instead of replaying the
@@ -109,23 +99,23 @@ export class Controller {
       return visibleHash(pruneBlocks(blocks, op)) === visibleHash(blocks) ? [] : [op]
     })
     if (!operations.length) throw new Error("No eligible content for the selected pruning modes")
-    await this.applyOperations(operations, expected)
+    await this.apply(loaded, operations, check)
   }
 
   async deleteRanges(ranges: string[][]) {
-    const { groups, loaded, expected } = await this.selection(ranges)
+    const { groups, loaded, check } = await this.selection(ranges)
     const operations = groups.filter((blocks) => blocks.some((block) => block.kind !== "deleted"))
       .map((blocks) => operation("delete", blocks, undefined, loaded.tokenizer))
     if (!operations.length) throw new Error("Selected ranges are already deleted")
-    await this.applyOperations(operations, expected)
+    await this.apply(loaded, operations, check)
   }
 
   async prepareRestore(ranges: string[][]): Promise<RestorePlan> {
     if (this.job) throw new Error("Apply or discard the summary draft before restoring context")
-    const { groups, loaded, expected } = await this.selection(ranges)
+    const { groups, loaded } = await this.selection(ranges)
     const operations = groups.map((blocks) => operation("expand", blocks, undefined, loaded.tokenizer)).filter((op) => op.summaryIDs?.length || op.pruneTargets?.length || op.deletedIDs?.length)
     if (!operations.length) throw new Error("No restorable summaries, pruning or deleted ranges in the selection")
-    return { operations, ...expected }
+    return { operations, revision: loaded.policy.revision, fingerprint: loaded.fingerprint }
   }
 
   async restoreRanges(ranges: string[][]) {
@@ -135,7 +125,7 @@ export class Controller {
 
   async checkSnapshot(expected: Expected) {
     await this.requireIdle()
-    const loaded = await this.load()
+    const loaded = await this.view()
     requireNoUndo(loaded.session)
     if (loaded.policy.revision !== expected.revision || loaded.fingerprint !== expected.fingerprint)
       throw new Error("Session changed; refresh and select again.")
@@ -155,12 +145,24 @@ export class Controller {
     if (!operations.length) throw new Error("No operations to apply")
     const authorize = this.writeGuard(guard)
     const loaded = await this.checkSnapshot(expected)
-    const pending = { ...loaded.policy, revision: expected.revision + operations.length, operations: [...loaded.policy.operations, ...operations] }
+    await this.apply(loaded, operations, authorize)
+  }
+
+  private async apply(loaded: View, operations: Operation[], authorize: () => void) {
+    authorize()
+    const revision = loaded.policy.revision
+    const pending = { ...loaded.policy, revision: revision + operations.length, operations: [...loaded.policy.operations, ...operations] }
     const next = readPolicy({ id: this.sessionID, metadata: { [KEY]: pending } })
-    const blocks = this.validateEdits(loaded.raw, next, expected.revision, loaded.tokenizer)
     this.requireUnprotected(loaded, operations.filter(op => op.mode !== "partition").flatMap((op) => op.sourceIDs))
+    if (!("raw" in loaded)) {
+      // Only the server can replay a projected view's hidden layers. Commit
+      // verifies the entire proposal against fresh history and the live gate.
+      const expected = { revision, fingerprint: loaded.fingerprint }
+      await this.host.update(this.sessionID, { [KEY]: next }, expected, authorize)
+      return
+    }
+    this.validateEdits(loaded.raw, next, revision, loaded.tokenizer)
     await this.save(loaded, next, authorize)
-    return blocks
   }
 
   private validateEdits(raw: Envelope[], next: Policy, revision: number, basis: TokenBasis) {
@@ -169,11 +171,10 @@ export class Controller {
       if (index >= revision && op.mode === "partition") validatePartition(op, replay.blocks, basis, this.config.subturns)
       replay.apply(op)
     }
-    return replay.blocks
   }
 
   async summary(id: string): Promise<SummaryView> {
-    const loaded = await this.load()
+    const loaded = await this.view()
     const block = loaded.blocks.find((block) => block.summaryID === id)
     const op = loaded.policy.operations.findLast((op) => op.id === id || (op.mode === "revise" && op.targetID === id))
     if (!block || op?.summary === undefined) throw new Error("This summary is no longer visible. Refresh and select it again.")
@@ -188,8 +189,8 @@ export class Controller {
     if (!block || historyHash(block.messages) !== historyHash(view.block.messages)) throw new Error("Summary changed; reopen it before editing")
     if (text.trim() === view.text) return view
     const op = { ...operation("revise", [block], undefined, view.tokenizer), targetID: view.id, summary: text.trim() }
-    const blocks = await this.applyOperations([op], view, authorize)
-    const edited = blocks.find(block => block.summaryID === view.id)!
+    const edited = { ...block, messages: replacement(op, [block]).messages }
+    await this.apply(loaded, [op], authorize)
     return { ...view, text: op.summary, block: edited, revision: view.revision + 1 }
   }
 
@@ -206,12 +207,12 @@ export class Controller {
     }
   }
 
-  async summarize(mode: "compact" | "brief", ids: string[], override?: ModelChoice, frozen?: Loaded, isolation: Isolation = "off", onReview?: (reason: SummaryReview) => void): Promise<Draft> {
+  async summarize(mode: "compact" | "brief", ids: string[], override?: ModelChoice, frozen?: View, isolation: Isolation = "off", onReview?: (reason: SummaryReview) => void): Promise<Draft> {
     if (this.job) throw new Error("Apply or discard the current draft before starting another compaction")
     this.beginWork()
     try {
       await this.requireIdle()
-      const loaded = frozen ?? await this.load()
+      const loaded = frozen ?? await this.view()
       requireNoUndo(loaded.session)
       const selected = resolveRanges(loaded.blocks, [ids])[0]
       this.requireUnprotected(loaded, ids)
@@ -233,6 +234,7 @@ export class Controller {
   }
 
   async dump(hostVersion: string) {
+    if (this.host.dump) return this.host.dump()
     const loaded = await this.load()
     const value = snapshot(this.sessionID, hostVersion, loaded.blocks, loaded.policy, loaded.runtime, loaded.tokenizer, loaded.usage)
     return this.storage.write(`dump-${Date.now()}-${hash(this.sessionID).slice(0, 8)}.json`, value)
@@ -263,8 +265,8 @@ export class Controller {
     if (!this.working) await this.releaseJob()
   }
 
-  defaultModel(loaded: Loaded): ModelChoice | undefined {
-    const main = sessionModel(loaded.session, loaded.raw, loaded.models)
+  defaultModel(loaded: View): ModelChoice | undefined {
+    const { main } = loaded
     const model = loaded.models.find(m => m.id === main?.modelID && m.providerID === main.providerID)
     return summaryModel(main, this.config.summarizer, model)
   }
@@ -309,7 +311,7 @@ export class Controller {
     if (this.disposed) throw new Error("Context inspector is closed")
   }
 
-  private requireUnprotected(loaded: Loaded, ids: string[]) {
+  private requireUnprotected(loaded: View, ids: string[]) {
     const pause = loaded.auto?.pause
     if (pause && ids.some(id => (pause.protectedIDs ?? [pause.userID]).includes(id)))
       throw new Error("This selection includes protected input. Choose earlier turns or subturns.")
@@ -325,25 +327,11 @@ export class Controller {
     if (next.operations.slice(revision).some(op => op.mode === "partition")) {
       // The routed model can differ from the session selector. The server
       // independently verifies the live gate and its pinned basis at admission.
-      const basis = loaded.auto?.pause?.tokenizer ?? this.mainTokenizer(session, raw, await this.host.models())
+      const models = loaded.auto?.pause ? loaded.models : await this.host.models()
+      const basis = loaded.auto?.pause?.tokenizer ?? mainTokenizer(sessionModel(session, raw, models), models, this.config)
       this.validateEdits(raw, next, revision, basis)
     }
     authorize()
     await this.host.update(this.sessionID, { ...session.metadata, [KEY]: next }, { revision, fingerprint: loaded.fingerprint }, authorize)
   }
-}
-
-function sessionModel(session: Session, raw: Envelope[], models: Model[]): ModelChoice | undefined {
-  const active = session.model
-  if (active) return { providerID: active.providerID, modelID: active.id, variant: active.variant }
-  // An unselected session can continue on its own last model, independently of the server default.
-  const history = activeMessages(raw, session.revert)
-  const last = history.findLast(message => message.info.kind === "assistant")?.info
-  if (last?.role === "assistant") {
-    const { providerID, modelID, variant } = last
-    if (models.some(model => model.providerID === providerID && model.id === modelID)) return { providerID, modelID, variant }
-    return undefined
-  }
-  const user = history.findLast(message => message.info.role === "user")?.info
-  return user?.role === "user" && user.model.providerID && user.model.modelID ? user.model : undefined
 }

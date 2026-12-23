@@ -8,7 +8,7 @@ import type { Host } from "./host-contract.ts"
 import { emptyPolicy, readPolicy, type Policy } from "./ledger.ts"
 import { requireNoUndo, type Envelope } from "./model.ts"
 import { transcriptView } from "./normalize.ts"
-import { validateNativePolicy } from "./projection.ts"
+import { nativeValidation, validateNativePolicy } from "./projection.ts"
 import { rememberPolicy, revertPolicy } from "./revert.ts"
 
 function ledgerIdentity(session: SessionInfo) {
@@ -17,7 +17,7 @@ function ledgerIdentity(session: SessionInfo) {
   return hash({ location, parentID, fork, revert, ledger: metadata?.[KEY] })
 }
 
-type SessionRead = { session: SessionInfo; messages?: Envelope[] }
+type SessionRead = { session: SessionInfo; native?: SessionMessageInfo[]; messages?: Envelope[] }
 
 export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
   const loading = new Map<string, Promise<SessionRead>>()
@@ -107,16 +107,30 @@ export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
     return persist(current, action, next, reset)
   }
 
-  async function loadSession(sessionID: string, retry = true): Promise<SessionRead> {
+  async function sessionHeader(sessionID: string) {
+    signal.throwIfAborted()
     const session = await ctx.session.get({ sessionID })
     signal.throwIfAborted()
     if (session.location.directory !== ctx.location.directory)
       throw new Error("Session location changed. Reopen the context manager in its current location.")
-
     const saved = session.metadata?.[KEY]
     const owner = saved && typeof saved === "object" && "sessionID" in saved ? saved.sessionID : undefined
     const child = session.parentID && !session.metadata?.context_manager_job
-    if ((session.fork || child) && owner !== session.id) {
+    return { session, saved, owner, inherited: (session.fork || child) && owner !== session.id }
+  }
+
+  // Quiet polls and helper ownership checks only need metadata. Copied ledgers
+  // must still pass through the coalesced initialization path.
+  async function metadataSession(sessionID: string) {
+    const { session, inherited } = await sessionHeader(sessionID)
+    if (inherited) return nativeSession(sessionID)
+    readPolicy(session)
+    return session
+  }
+
+  async function loadSession(sessionID: string, retry = true): Promise<SessionRead> {
+    const { session, saved, owner, inherited } = await sessionHeader(sessionID)
+    if (inherited) {
       if (saved !== undefined && typeof owner !== "string")
         throw new Error(session.fork ? "Invalid copied fork ledger" : "Invalid inherited context-manager state")
       const original = typeof owner === "string" ? readPolicy({ id: owner, metadata: session.metadata }) : undefined
@@ -135,13 +149,13 @@ export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
 
     const current = await ctx.session.get({ sessionID })
     if (signal.aborted) throw new Error("Context manager unloaded during context inspection")
-    if (hash(current.revert) !== hash(session.revert) || hash(current.metadata?.[KEY]) !== hash(saved)) {
+    if (current.time.updated !== session.time.updated || hash(current.revert) !== hash(session.revert) || hash(current.metadata?.[KEY]) !== hash(saved)) {
       if (!retry) throw new Error("Session changed during context inspection; retry after native revert settles")
       return loadSession(sessionID, false)
     }
     if (current.location.directory !== session.location.directory) throw new Error("Session location changed during context inspection")
     const sameModel = session.agent === current.agent && hash(session.model) === hash(current.model)
-    return { session: current, messages: sameModel ? raw : transcriptView(current, native) }
+    return { session: current, native, messages: sameModel ? raw : transcriptView(current, native) }
   }
 
   // An inspection can reuse the history it already read to reconcile the
@@ -159,31 +173,61 @@ export function nativeSessions(ctx: Plugin.Context, signal: AbortSignal) {
     return (await read(sessionID)).session
   }
 
+  // A request owns a snapshot taken after the hook started. Let an older
+  // inspection finish any initialization/repair, but never borrow its history.
+  async function requestSession(sessionID: string) {
+    const pending = loading.get(sessionID)
+    if (pending) await pending
+    return read(sessionID)
+  }
+
+  // Recheck identity even on the ordinary under-budget path. A changed ledger,
+  // undo, or newly updated session needs normal reconciliation. This shortcut
+  // is local to one request; timestamps are not history revisions.
+  async function recheck(initial: SessionInfo): Promise<SessionRead> {
+    const current = await ctx.session.get({ sessionID: initial.id })
+    signal.throwIfAborted()
+    checkMaintenance(current)
+    if (current.time.updated === initial.time.updated && ledgerIdentity(current) === ledgerIdentity(initial)) return { session: current }
+    const refreshed = await requestSession(initial.id)
+    const native = refreshed.native ?? await ctx.session.context({ sessionID: initial.id })
+    return { session: refreshed.session, native }
+  }
+
   async function messages(sessionID: string) {
     const current = await read(sessionID)
     return current.messages ?? transcriptView(current.session, await ctx.session.context({ sessionID }))
   }
 
   const update: Host["update"] = async (id, metadata, expected, guard) => {
-    const session = await nativeSession(id)
+    // Checked commits have already reconciled. Bracket the final, independent
+    // history read with fresh metadata reads, including same-revision changes.
+    const session = expected ? await ctx.session.get({ sessionID: id }) : await nativeSession(id)
+    checkMaintenance(session, expected !== undefined)
     const native = await ctx.session.context({ sessionID: id })
     const current = await ctx.session.get({ sessionID: id })
     checkMaintenance(current, expected !== undefined)
     const raw = transcriptView(current, native)
-    if (expected) {
-      const before = readPolicy(current)
-      if (before.revision !== expected.revision || historyHash(raw) !== expected.fingerprint || hash(before) !== hash(readPolicy(session)))
-        throw new Error("Session or policy changed before native maintenance commit")
-    }
     const saved = metadata[KEY] === undefined ? current.metadata?.[KEY] : metadata[KEY]
     const policy = readPolicy({ id, metadata: { [KEY]: saved } })
-    validateNativePolicy(native, raw, policy)
-    const next = metadata[KEY] === undefined ? undefined : rememberPolicy(raw, policy)
+    if (expected) {
+      const before = readPolicy(current)
+      // Both reads could already see an independent same-revision replacement.
+      // The submitted operation prefix must still name that exact base.
+      const base = { ...policy, revision: expected.revision, operations: policy.operations.slice(0, expected.revision) }
+      const signature = hash(before)
+      if (before.revision !== expected.revision || signature !== hash(readPolicy(session)) ||
+          signature !== hash(base) || historyHash(raw) !== expected.fingerprint)
+        throw new Error("Session or policy changed before native maintenance commit")
+    }
+    let next: Policy | undefined
+    if (metadata[KEY] === undefined) validateNativePolicy(native, raw, policy)
+    else next = rememberPolicy(raw, policy, nativeValidation(native))
     await persist(current, "native maintenance commit", next, metadata[AUTO_KEY], guard)
   }
 
   return {
-    nativeSession, messages, checkOwner, update,
+    nativeSession, metadataSession, requestSession, recheck, messages, checkOwner, update,
     drain: () => Promise.allSettled([...loading.values(), ...writing]),
   }
 }

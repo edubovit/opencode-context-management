@@ -9,7 +9,7 @@ import { sharedSubturn, type Block } from "./blocks.ts"
 import { COMPACTION_MODES, selectedModes, toggleMode, type Compaction } from "./compaction.ts"
 import { CompactionMenu, SplitCount } from "./compaction-menu.tsx"
 import { ContextOverview } from "./context-overview.tsx"
-import type { Controller, Loaded } from "./controller.ts"
+import type { Controller, View } from "./controller.ts"
 import { createInspectorContent } from "./inspector-content.ts"
 import { ModelPicker, PauseExit, StrategyPicker, type Picker } from "./inspector-dialogs.tsx"
 import { createInspectorSession } from "./inspector-session.ts"
@@ -25,7 +25,7 @@ import { inputBlocked, type InspectorUI } from "./ui.ts"
 type Reader = { kind: "summary"; editor: SummaryEditor } | { kind: "turn"; block: Block; label: string }
 
 export function Inspector(props: {
-  api: InspectorUI; sessionID: string; controller: Controller; back?: () => void; subagents?: () => void; takeInitial?: () => Loaded | undefined
+  api: InspectorUI; sessionID: string; controller: Controller; back?: () => void; subagents?: () => void; takeInitial?: () => View | undefined
 }) {
   const { api, controller, sessionID } = props
   const back = () => props.back ? props.back() : api.ui.router.navigate({ type: "session", sessionID })

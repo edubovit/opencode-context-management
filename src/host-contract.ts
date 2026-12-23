@@ -2,6 +2,7 @@ import type { Envelope, Model, ModelChoice, Session } from "./model.ts"
 import type { AutoControl, AutoState, Expected } from "./auto-state.ts"
 import type { RuntimeCapture } from "./storage.ts"
 import type { SummaryProgress } from "./summary-progress.ts"
+import type { ProjectedView } from "./inspection.ts"
 
 export type HelperPurpose = "summary" | "edit"
 export type HelperTrigger = "manual" | "auto"
@@ -17,6 +18,8 @@ export type SessionSnapshot = {
 export interface Host {
   readonly readOnly?: boolean
   inspect?(): Promise<SessionSnapshot>
+  view?(): Promise<ProjectedView>
+  dump?(): Promise<string>
   auto?: AutoControl
   session(id: string): Promise<Session>
   messages(id: string): Promise<Envelope[]>

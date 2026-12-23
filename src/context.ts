@@ -14,7 +14,7 @@ export { operation, replacement, replacementTokens, serialize, splitOperation, s
 export { TOOL_OUTPUT_PRUNED } from "./pruning.ts"
 export { toolText } from "./text.ts"
 
-type Observer = (op: Operation, selected: Block[]) => void
+export type Observer = (op: Operation, selected: Block[]) => void
 
 export function project(active: Envelope[], policy: Policy, observe?: Observer, unavailable?: ReadonlySet<string>) {
   const replay = new Replay(active, policy, unavailable)

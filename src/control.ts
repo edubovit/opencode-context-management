@@ -1,12 +1,15 @@
 import type { OpenCodeClient } from "@opencode/client"
-import { ContextManager, errorMessage, type Inspection, type Observation } from "./rpc.ts"
+import { ContextManager, errorMessage, type Inspection, type InspectorResponse, type Observation } from "./rpc.ts"
 import type { Host } from "./host-contract.ts"
 import type { Artifacts } from "./storage.ts"
 import { KEY, VERSION } from "./config.ts"
+import { hash } from "./fingerprint.ts"
 import type { Policy } from "./context.ts"
 
 export function remoteHost(source: OpenCodeClient | (() => OpenCodeClient), sessionID: string, readOnly = false) {
   let pending: Promise<Inspection> | undefined
+  let pendingView: Promise<InspectorResponse> | undefined
+  let settingsHash: string | undefined
   let closed = false
   const jobs = new Set<string>()
   const creates = new Set<Promise<string>>()
@@ -30,7 +33,20 @@ export function remoteHost(source: OpenCodeClient | (() => OpenCodeClient), sess
     }).finally(() => { pending = undefined })
     return pending
   }
+  const view = () => {
+    pendingView ??= call(async ({ rpc, options }) => {
+      const snapshot = await (readOnly ? rpc.observeView({ sessionID }, options) : rpc.inspectView({ sessionID }, options))
+      if (snapshot.version !== VERSION) throw new Error("Server/TUI plugin versions differ. Reload the plugin and reconnect the terminal.")
+      const signature = hash(snapshot.settings)
+      if (settingsHash && signature !== settingsHash) throw new Error("Context manager settings changed. Reopen the inspector.")
+      settingsHash = signature
+      return snapshot
+    }).finally(() => { pendingView = undefined })
+    return pendingView
+  }
   const writable = () => { if (readOnly) throw new Error("This context observer is read-only") }
+  const checked = () => ({ sessionID, version: VERSION, settingsHash })
+  const dump = async () => { writable(); return call(({ rpc, options }) => rpc.dump(checked(), options)) }
   const auto = {
     state: async (_id: string) => readOnly ? (await load()).auto : call(({ rpc, options }) => rpc.state({ sessionID }, options)),
     command: async (_id: string, command: Parameters<NonNullable<Host["auto"]>["command"]>[1]) => { writable(); return call(({ rpc, options }) => rpc.command({ sessionID, command }, options)) },
@@ -47,10 +63,12 @@ export function remoteHost(source: OpenCodeClient | (() => OpenCodeClient), sess
     readOnly,
     auto,
     inspect: load,
+    view: async () => (await view()).view,
+    dump,
     session: async () => (await load()).session,
     messages: async (id) => { if (id === sessionID) return (await load()).messages; writable(); return call(({ rpc, options }) => rpc.jobHistory({ sessionID, jobID: id }, options)) },
     progress: async (jobID) => { writable(); return call(({ rpc, options }) => rpc.jobProgress({ sessionID, jobID }, options)) },
-    models: async () => (await load()).models,
+    models: () => call(({ rpc, options }) => rpc.models(checked(), options)),
     idle: async () => readOnly ? (await load() as Observation).idle : call(({ rpc, options }) => rpc.idle({ sessionID }, options)),
     // The following idle RPC checks live eligibility at the current location.
     configured: async () => !closed,
@@ -83,9 +101,9 @@ export function remoteHost(source: OpenCodeClient | (() => OpenCodeClient), sess
   }
   const artifacts: Artifacts = {
     capture: async () => (await load()).runtime,
-    write: async () => { writable(); return call(({ rpc, options }) => rpc.dump({ sessionID }, options)) },
+    write: dump,
   }
-  return { host, artifacts, load, children: (cursor?: string) => call(({ rpc, options }) => rpc.children({ sessionID, cursor }, options)), close: async () => {
+  return { host, artifacts, load, view, children: (cursor?: string) => call(({ rpc, options }) => rpc.children({ sessionID, cursor }, options)), close: async () => {
     closed = true
     await Promise.allSettled([...creates])
     const results = await Promise.allSettled([...jobs].map((id) => host.remove(id)))

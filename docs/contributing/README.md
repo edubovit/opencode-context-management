@@ -75,6 +75,16 @@ Inspect `result.json` under each printed fixture root. Require **`result.passed:
 
 Report the host versions, platform and checks actually run. Synthetic HTTP and terminal tests do not establish live summary quality, capacity, billing or universal signed/opaque transport support. Live-provider testing requires explicit provider, model and request-limit authorization.
 
+### Optional long-history benchmark
+
+```sh
+node --max-old-space-size=9000 --import tsx script/performance-smoke.ts /absolute/path/to/opencode /absolute/path/to/plugin/src 120
+```
+
+Run sequentially for each checkout, using the same host and screenshot count. The script loads both halves of the specified plugin, including its ledger writer, and uses the private loopback fixture. The default 120 screenshots produce about 300 MB of synthetic stored history with 49 summaries. Allow several GB of free memory. Use `0` to isolate the text-only cost.
+
+Compare the four gaps between the previous assistant's `time.completed` and the next one's `time.created`, plus state, inspector, delete and restore timings. The gap includes Core preparation. The inspector measurement includes RPC and replay, excluding terminal drawing. Check hidden material stays off the wire, all new tool results survive, and restoration returns the identical next generation request within each run. IDs and fingerprints vary across runs. Keep time comparisons out of the pass criteria.
+
 ### Optional prompt evaluation
 
 `npm run eval:prompts -- /absolute/path/to/opencode provider/model 10 --show` sends ten sequential, potentially billable **stateless** generation requests to the configured OpenCode service. Use a named model (optionally `provider/model#variant`). The command requires the explicit count and runs separately from `check` and `test:integration`. It sends synthetic cases and their generated responses, never a saved session. Omit `--show` for counts and literal checks alone. OpenCode may retry provider errors; the request count is a limit on client calls.
@@ -90,7 +100,7 @@ All paths below are relative to `src/`.
 | Plugin startup | `server.ts`, `config.ts` | Validate settings, register hidden deny-all agents, hooks and events, own shutdown |
 | Session access | `host.ts`, `host-contract.ts`, `host-runtime.ts`, `host-sessions.ts`, `activity.ts` | Public host adapter, call-scoped history reads, coalesced initialization, idle evidence and final checked writes |
 | Helpers | `host-helpers.ts`, `host-response.ts`, `summary-progress.ts` | Creation, owner and attempt lifetime, full response validation, streamed and saved progress |
-| Inspector transport | `rpc.ts`, `server-rpc.ts`, `control.ts` | Strict inputs, authenticated location-scoped methods and events, writable or passive remote access |
+| Inspector transport | `rpc.ts`, `server-rpc.ts`, `control.ts`, `inspection.ts` | Strict inputs, authenticated location-scoped methods and events, projected views and full inspection |
 | History | `normalize.ts`, `model.ts`, `fingerprint.ts`, `history.ts` | Native identity, model visibility, stable hashes and active spans |
 | Ledger replay | `ledger.ts`, `context.ts`, `blocks.ts`, `operations.ts`, `pruning.ts` | Decode, group, apply ordered edits, retain pre-images and expand layers |
 | Fork and undo | `fork.ts`, `revert.ts`, `retention.ts` | Prove history correspondence, rebuild only retained layers and ownership |
@@ -109,6 +119,8 @@ All paths below are relative to `src/`.
 3. OpenCode lowers the native history before the context hook. `projectContext` edits the supplied `SessionRequestMessage` entries while replaying the ledger. Preserve current-hook redactions, system records, attachments, provider state and chronological tool updates. Do not reconstruct content from the transcript.
 4. Validate selected role, source, call and result identity. Reject missing or ambiguous pairs, including stray duplicates. A known omitted background shell or cut assistant is a narrow exception. A summary over a tool-only subturn emptied by an earlier edit uses its original incoming slot. A host-omitted assistant range requires a uniquely provable gap. Expansion restores exactly the pre-edit entries, including an empty set.
 5. The guard counts projected messages and available system/tool context. Cache only within this hook, keyed by the full policy hash; two alternatives can share a revision. The provider may still change framing or filter media. Stored history, effective blocks, hook messages, wire requests and exports are distinct.
+
+An ordinary under-budget request with a settled ledger reads active history once. Start a fresh read after any older inspection. Reuse its native messages for accounting and its normalized view for the same routed model. Recheck session metadata before admission and dispatch. On observed changes reconcile and verify the native input again; a changed epoch or history prevents reuse. Neither IDs nor `time.updated` prove identical content across hooks. Compute matching, measured and pending prefix hashes by advancing one request-local digest over the canonical JSON array. Preserve exact historical bytes, including separators and the closing bracket at each boundary.
 
 Runtime hooks expose `providerMetadata`; AI constructors normalize it to `native`. Use `TextPart.make` to construct text. Guard opaque state under either spelling, preserve proof on large-result edits and remove both spellings when replacing a result entirely. Keep native checkpoints read-only and refuse edits to unsettled shells or tools.
 
@@ -165,7 +177,7 @@ Coalesce initialization and recheck policy, history, location, revert and dispos
 - Compare against the effective target's input capacity minus headroom. Unknown target limits fail closed. Keep output caps intact. Use the local estimate directly without an anchor. For a matched request, forecast `input + output + added − credit`. Credit removals at their local cost, capped by their share of measured usage rounded down, separately for the prompt and the reply. This preserves unexplained overhead and prevents a local overcount from erasing the retained reply. For a reconstructed report only, keep the current local count as a floor. Use media allowances for typed attachments, excluding encoded bytes. Protect the last-resort tail using visible text and media alone because prefix replacement can invalidate encrypted reasoning.
 - Protect steered and active inputs, including synthetic input preceding a steer. A summary may end at the preceding closed answer without persisting a partition. Only the final active subturn becomes the protected tail after a valid split. Follow the [range and fallback rules](../../README.md#how-auto-chooses-a-range); only a live AUTO owner may summarize inside the protected span after verifying the exempt tail.
 - Last resort uses prefix-only helpers, at most four rounds and 64 calls, and requires a complete fitting result. Log once via the inherited Effect logger and emit the warning RPC event. Warnings do not navigate or grant authority.
-- Manual writes go through `Controller.applyOperations`. Initial pause publication and maintenance check revision, fingerprint, idle or gate authority, protected history and native undo. Recheck after awaited reads; invoke the local synchronous guard immediately before native persistence. Only `{ revision, fingerprint }` crosses RPC as a precondition. Do not promise rollback after admission or a transaction against external writers.
+- Manual writes go through the controller's checked apply path. Initial pause publication and maintenance check revision, fingerprint, idle or gate authority, protected history and native undo. Recheck after awaited reads; invoke the local synchronous guard immediately before native persistence. Only `{ revision, fingerprint }` crosses RPC as a precondition. Verify the proposed ledger prefix against the latest policy even if both native reads saw the same replacement. Do not promise rollback after admission or a transaction against external writers.
 - Resume the original held hook. Stop, movement, deletion, reload, unload or event loss revokes authority. Stale events and late cleanup cannot cancel or overwrite a successor. An idle observation is evidence, not a lock. A timeout does not interrupt the session; unloading cancels the shared wait.
 - Let Core deliver pending input. On 2.6.5+ an interrupt with resume and a pending steer can drain queued work after that steer. Clearing a revert without pending wakeable work can leave history unchanged; a parked fork notice waits for input. Test the order and exact number of requests.
 
@@ -181,7 +193,9 @@ The request hook supplies the shared system prompt once. The initial user messag
 
 Lock before asynchronous preflight. Retry failed ranges only and apply a complete batch atomically. Summary edits use a separate summary-only dialogue and require explicit application. Progress belongs to an attempt, not a timestamp. Join deltas by assistant, type and type-relative ordinal; authoritative end text and persisted parts replace overlapping live text. Tokenize joined text with the helper's basis. Progress never authorizes application.
 
-Use public theme, router and keymap APIs. Native dialogs and readers own input. Exercise small screens, cursor reveal, selection anchors, footer bounds, busy guards and stale responses. An observer calls only passive `children` and `observe` paths, never initialization, reconciliation or live gate validation. Refuse mutations independently in the remote adapter and controller. Polling is coalesced; readers freeze a snapshot. Ignore late responses and revoke navigation on disposal.
+`inspectView` and `observeView` replay on the server. Send the original turn index, model selection, usage, fingerprint, policy and current blocks, including top pruning targets per merged leaf. Omit `raw`, `previous`, `pruning`, `segments` and the duplicate metadata ledger. Only full replay may open a hidden layer. The server validates proposed operations against fresh history before writing. Retain `inspect` and `observe` for callers needing the full normalized transcript. Quiet state polls, catalog reads and helper progress checks should avoid loading owner history. A live suspension still needs fresh validation.
+
+Use public theme, router and keymap APIs. Native dialogs and readers own input. Exercise small screens, cursor reveal, selection anchors, footer bounds, busy guards and stale responses. An observer calls only passive `children`, `observeView` and `observe` paths, never initialization, reconciliation or live gate validation. Refuse mutations independently in the remote adapter and controller. Polling is coalesced; readers freeze a snapshot. Ignore late responses and revoke navigation on disposal.
 
 ## Storage and privacy
 

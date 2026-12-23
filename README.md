@@ -40,7 +40,7 @@ Install from source with OpenCode **>=2.4.3 <3**, Node.js **22+** and npm. There
 
 **Updating:** Upgrade OpenCode first. Configuration and plugin changes can reload live. Update dependencies between sessions, then restart the service and reconnect the terminal so plugin versions match. For [development](docs/contributing/README.md), keep the live installation in a separate frozen clone.
 
-Version 4.12 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. Back up before upgrading: older versions may be unable to read the current cache, ledger or turn boundaries. Older configurations may still contain `autocompaction.estimateMultiplier`; valid values are accepted and ignored. Use `headroom` to set the safety margin.
+Version 4.13 reads session ledgers 7–15 and writes format 15. Existing summaries keep their original wording and restoration layers. Back up before upgrading: older versions may be unable to read the current cache, ledger or turn boundaries. Older configurations may still contain `autocompaction.estimateMultiplier`; valid values are accepted and ignored. Use `headroom` to set the safety margin.
 
 ## Select and reduce context
 
@@ -320,6 +320,7 @@ When the main session uses **Persistent**, helpers inherit the model with **defa
 ## Storage, privacy and limits
 
 - **Session data:** OpenCode metadata stores reductions and strategy. Pruning and deletion leave original messages and spills intact. Disabling the plugin can expose stored context again.
+- **Long sessions:** The inspector receives the current blocks and restoration targets. Hidden layers stay on the server. OpenCode and the plugin still read stored history to prepare requests, including attachments inside earlier summaries. If a media-heavy session remains slow, carry a short handoff into a fresh session. A full fork copies that history.
 - **Summary privacy:** Helpers are instructed to omit secret values from their replies. This provides no guaranteed redaction. Selected text and any included background reach the helper model before it answers. Use an appropriate provider and keep sensitive data out of its input.
 - **Server files:** Runtime captures, accounting caches, plugin spills and exports live under `~/.local/state/opencode-context-manager/<directory-hash>/`, keyed by the absolute working directory. Only plugin spills older than seven days are cleaned automatically at startup. OpenCode manages its own `tool-output` directory and retention.
 - **Exports:** **o** saves normalized effective context before provider conversion. Hidden restoration layers are excluded. Audit history can contain summary revisions and sensitive text; captures can include instructions and tool definitions. OpenCode Desktop's Context panel and native Markdown and JSON exports read stored messages and may include material you removed from effective context.

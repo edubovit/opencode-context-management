@@ -17,6 +17,7 @@ import { InspectorRoute } from "../src/inspector-route.tsx"
 import type { remoteHost } from "../src/control.ts"
 import { watchSuspensions } from "../src/tui.tsx"
 import { Controller } from "../src/controller.ts"
+import { loadInspection, projectInspection } from "../src/inspection.ts"
 import { Storage } from "../src/storage.ts"
 import type { RuntimeCapture } from "../src/storage.ts"
 import { KEY, settings, VERSION } from "../src/config.ts"
@@ -318,11 +319,13 @@ test("the writable route tracks its remote and returns to the original session",
   const client = {
     session: { get: async () => ({ location: { directory: "/fixture" } }) },
     rpc: () => ({
-      inspect: async () => {
+      inspectView: async () => {
         inspections++
         return {
-          version: VERSION, settings: config, session: data.session, messages: data.messages,
-          models: [data.model], auto: { strategy: "AUTO_PER_TURN" },
+          version: VERSION, settings: config,
+          view: projectInspection(loadInspection({
+            session: data.session, messages: data.messages, models: [data.model], auto: { strategy: "AUTO_PER_TURN" },
+          }, config)),
         }
       },
     }),
@@ -355,7 +358,7 @@ test("the observer retries failed loads only on f and ignores replies after goin
     session: { get: async () => ({ location: { directory: "/fixture" } }) },
     rpc: () => ({
       children: async () => ({ version: VERSION, title: "Parent task", items: [child("first-child")] }),
-      observe: async () => {
+      observeView: async () => {
         if (++loads === 1) throw new Error("Observation failed")
         await gate.promise
         throw new Error("Late failure")

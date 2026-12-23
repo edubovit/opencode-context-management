@@ -1,7 +1,7 @@
 import type { Message } from "@opencode/ai"
 import type { SessionMessageInfo } from "@opencode/client"
 import { z } from "zod"
-import { hash } from "./fingerprint.ts"
+import { arrayPrefixes, hash } from "./fingerprint.ts"
 import type { TokenBasis } from "./tokens.ts"
 import { budgetUnits, localTokens, outputUnits, type BudgetUnit } from "./budget-units.ts"
 export { budgetUnits, localTokens, type BudgetUnit } from "./budget-units.ts"
@@ -50,9 +50,9 @@ export function budgetScope(identity: Pick<BudgetIdentity, "model" | "agent" | "
   })
 }
 
-function prefix(native: readonly SessionMessageInfo[]) { return { length: native.length, hash: hash(native) } }
-function matches(saved: z.infer<typeof prefixSchema>, native: readonly SessionMessageInfo[]) {
-  return saved.length <= native.length && saved.hash === hash(native.slice(0, saved.length))
+// Share only within a single hook, over its unchanged native snapshot.
+export function nativePrefixes(native: readonly SessionMessageInfo[]) {
+  return arrayPrefixes(native, message => message)
 }
 
 function reported(message: Assistant, identity: BudgetIdentity, variant = identity.model.variant) {
@@ -94,7 +94,10 @@ export function prepareBudget(
   identity: BudgetIdentity, native: readonly SessionMessageInfo[], current: readonly Message[],
   system: readonly { text: string }[], tools: Record<string, unknown>, basis: TokenBasis, policy: string,
   saved?: BudgetState, bootstrap?: (response: Assistant) => { messages: readonly Message[]; policy: string },
+  prefix = nativePrefixes(native),
 ): BudgetState {
+  const matches = (expected: z.infer<typeof prefixSchema>) =>
+    expected.length <= native.length && expected.hash === prefix(expected.length).hash
   const reset = (): BudgetState => ({
     version: BUDGET_VERSION, scope: identity.scope, excludedReports: native.filter(message => message.type === "assistant").map(message => message.id),
   })
@@ -116,16 +119,16 @@ export function prepareBudget(
   if (!changed && anchor && anchor.prefix.length - 1 >= index && anchor.prefix.length - 1 > boundary) {
     const report = native[anchor.prefix.length - 1]
     if (report?.type === "assistant" && report.id === anchor.reportID && !excluded.has(report.id) &&
-        reported(report, identity, anchor.effortSwitch ? report.model.variant : identity.model.variant) && matches(anchor.prefix, native))
+        reported(report, identity, anchor.effortSwitch ? report.model.variant : identity.model.variant) && matches(anchor.prefix))
       return { ...state, anchor }
   }
   const response = native[index]
   const pending = saved?.pending
-  const paired = pending && pending.prefix.length === index && matches(pending.prefix, native)
+  const paired = pending && pending.prefix.length === index && matches(pending.prefix)
   if (changed && !paired) return reset()
   if (response?.type !== "assistant") return state
   const usage = reported(response, identity, prior?.variant)!
-  const sample = { reportID: response.id, prefix: prefix(native.slice(0, index + 1)), ...usage }
+  const sample = { reportID: response.id, prefix: prefix(index + 1), ...usage }
   if (paired) {
     const units = [...pending.units, ...outputUnits(response, basis)]
     return { ...state, anchor: {
@@ -139,8 +142,11 @@ export function prepareBudget(
   return { ...state, anchor: { ...sample, policy: reference?.policy ?? policy, units, matched: false } }
 }
 
-export function recordRequest(state: BudgetState, native: readonly SessionMessageInfo[], units: BudgetUnit[], policy: string): BudgetState {
-  return { ...state, pending: { prefix: prefix(native), policy, units } }
+export function recordRequest(
+  state: BudgetState, native: readonly SessionMessageInfo[], units: BudgetUnit[], policy: string,
+  prefix = nativePrefixes(native),
+): BudgetState {
+  return { ...state, pending: { prefix: prefix(native.length), policy, units } }
 }
 
 export function estimateBudget(current: readonly BudgetUnit[], state: BudgetState): BudgetReading {

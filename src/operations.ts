@@ -39,13 +39,17 @@ export function operation(mode: Operation["mode"], selected: Block[], rule?: Pru
   }
 }
 
+export function pruningTargets(block: Block) {
+  return block.restorePruning ?? ordinaryLeaves(block).flatMap(leaf => {
+    const layer = leaf.pruning?.at(-1)
+    return layer ? [{ operationID: layer.operationID, sourceIDs: [...leaf.sourceIDs] }] : []
+  })
+}
+
 function restorationTargets(selected: Block[]) {
   const summaryIDs = selected.flatMap(block => block.summaryID ? [block.summaryID] : [])
   const deletedIDs = selected.flatMap(block => block.deletionID ? [block.deletionID] : [])
-  const pruneTargets = selected.flatMap(ordinaryLeaves).flatMap(block => {
-    const layer = block.pruning?.at(-1)
-    return layer ? [{ operationID: layer.operationID, sourceIDs: [...block.sourceIDs] }] : []
-  })
+  const pruneTargets = selected.flatMap(pruningTargets)
   return {
     ...(summaryIDs.length ? { summaryIDs } : {}),
     ...(deletedIDs.length ? { deletedIDs } : {}),

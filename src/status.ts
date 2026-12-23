@@ -13,7 +13,7 @@ export function toolStatus(blocks: Block[], rule: PruneRule, basis: TokenBasis =
   for (const block of blocks) {
     if (block.summaryID) result.summaries++
     if (block.kind === "deleted") result.deletions++
-    if (block.kind === "turn" && block.pruning?.length) result.prunings++
+    if (block.kind === "turn" && (block.pruning?.length || block.restorePruning?.length)) result.prunings++
     for (const message of block.messages) for (const part of visibleParts(message)) {
       if (part.type !== "tool") continue
       result.total++

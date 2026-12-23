@@ -3,7 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { Autocompaction, RequestOwner } from "./autocompaction.ts"
 import { inputBudget } from "./auto-state.ts"
 import { blockMessages } from "./blocks.ts"
-import { BUDGET_VERSION, budgetUnits, estimateBudget, prepareBudget, recordRequest, type BudgetReading, type BudgetState, type BudgetUnit } from "./budget.ts"
+import { BUDGET_VERSION, budgetUnits, estimateBudget, nativePrefixes, prepareBudget, recordRequest, type BudgetReading, type BudgetState, type BudgetUnit } from "./budget.ts"
 import { AGENT, EDIT_AGENT, type Settings } from "./config.ts"
 import { hash, historyHash } from "./fingerprint.ts"
 import { protectedMessages } from "./history.ts"
@@ -12,7 +12,7 @@ import { requireHelperInput } from "./host-response.ts"
 import { atLeast26 } from "./host-version.ts"
 import { readPolicy, type Policy } from "./ledger.ts"
 import { requireNoUndo, type Envelope } from "./model.ts"
-import { transcriptView } from "./normalize.ts"
+import { sessionView, transcriptView } from "./normalize.ts"
 import { projectContext, projectRequest } from "./projection.ts"
 import { replayTarget, requestRoute } from "./request-route.ts"
 import type { RuntimeCapture, Storage } from "./storage.ts"
@@ -56,6 +56,7 @@ function accounting(
     return cached
   }
   const initial = project(policy)
+  const prefix = nativePrefixes(native)
   const identity = { scope, model: event.model, agent: event.agent, credentialHash, reportsAvailable, previousEffort: route.previousEffort }
   const state = prepareBudget(identity, native, initial.messages, event.system, event.tools, basis, initial.key, previous, response => {
     const position = native.findIndex(message => message.id === response.id)
@@ -64,14 +65,14 @@ function accounting(
     if (changed < 0) return { messages: initial.messages, policy: initial.key }
     const historical = { ...policy, revision: changed, operations: policy.operations.slice(0, changed) }
     return { messages: projectRequest(native, raw, incoming, historical, target), policy: hash(historical) }
-  })
+  }, prefix)
   const measure = (candidate: Policy) => {
     const projection = project(candidate)
     const units = projection.units ??= budgetUnits(projection.messages, event.system, event.tools, basis, native)
     const budget = estimateBudget(units, state)
     return { projection, units, budget }
   }
-  return { state, measure, estimate: (candidate: Policy) => measure(candidate).budget }
+  return { state, prefix, measure, estimate: (candidate: Policy) => measure(candidate).budget }
 }
 
 function capture(event: SessionContext, measured: { projection: Projection; budget: BudgetReading }, limits: ReturnType<typeof inputBudget>): RuntimeCapture {
@@ -97,16 +98,12 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
     try { await write } finally { writes.delete(sessionID) }
   }
 
-  async function currentSession(sessionID: string, owner?: RequestOwner) {
-    const current = await adapter.nativeSession(sessionID)
-    owner?.check()
-    requireNoUndo(current)
-    return current
-  }
-
   async function context(event: SessionContext, owner?: RequestOwner) {
     const { sessionID } = event
-    const current = await currentSession(sessionID, owner)
+    const snapshot = await adapter.requestSession(sessionID)
+    const current = snapshot.session
+    owner?.check()
+    requireNoUndo(current)
     if (owner) {
       owner.busySince = current.time.busy
       owner.check()
@@ -123,21 +120,25 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
       if (trigger === "manual") return
       await budgetRequest(event, owner, current, policy, native, true)
     })
-    const native = await ctx.session.context({ sessionID })
+    const native = snapshot.native ?? await ctx.session.context({ sessionID })
     owner?.check()
-    if (owner) return budgetRequest(event, owner, current, policy, native, false)
+    // Visibility depends on the routed model. Only reuse the normalized
+    // snapshot when it used this same provider and model.
+    const sameModel = current.model?.providerID === event.model.providerID && current.model.id === event.model.id
+    const raw = (sameModel && snapshot.messages) || transcriptView(current, native, event.model, policy)
+    if (owner) return budgetRequest(event, owner, current, policy, native, false, raw)
     const target = native.some(message => message.type === "assistant" && message.credentialID &&
       message.content.some(part => part.type === "reasoning" && !part.text && part.native))
       ? await replayTarget(ctx, event.model) : event.model
-    event.messages = projectRequest(native, transcriptView(current, native, event.model, policy), event.messages, policy, target)
+    event.messages = projectRequest(native, raw, event.messages, policy, target)
   }
 
   async function budgetRequest(
     event: SessionContext, owner: RequestOwner, current: SessionInfo,
     policy: Policy, native: SessionMessageInfo[], helper: boolean,
+    raw = transcriptView(current, native, event.model, policy),
   ) {
     const { sessionID } = event
-    const raw = transcriptView(current, native, event.model, policy)
     const route = await requestRoute(ctx, event, current, config, native, policy.epoch)
     owner.check()
     // A stopped predecessor may already have admitted an artifact write.
@@ -148,8 +149,21 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
       const excludedReports = native.filter(message => message.type === "assistant").map(message => message.id)
       previous = { version: BUDGET_VERSION, scope: route.scope, excludedReports }
     }
-    const { state, estimate, measure } = accounting(event, native, raw, policy, route, previous)
+    const { state, prefix, estimate, measure } = accounting(event, native, raw, policy, route, previous)
     const limits = inputBudget(route.model, helper ? 0 : config.autocompaction.headroom)
+    async function recheck() {
+      const latest = await adapter.recheck(current)
+      owner.check()
+      requireNoUndo(latest.session)
+      // An edit can change the ledger while the hook is held. Only reapply
+      // it to these canonical messages if the original native input survived.
+      if (latest.native && (latest.native.length !== native.length ||
+          readPolicy(latest.session).epoch !== policy.epoch ||
+          nativePrefixes(latest.native)(native.length).hash !== prefix(native.length).hash))
+        throw new Error("Session history changed during request preparation; retry with the current context")
+      return latest.session
+    }
+
     await persist(sessionID, owner, () => store.saveBudget(sessionID, state))
     owner.check()
     if (helper) {
@@ -161,13 +175,15 @@ export function requestHooks(ctx: PluginContext, adapter: ReturnType<typeof plug
       await persist(sessionID, owner, () => store.saveCapture(capture(event, measure(policy), limits)))
       owner.check()
       await auto.beforeRequest(raw, {
+        session: sessionView(await recheck()),
         model: route.choice, effectiveModel: route.model, protectedIDs: [...protectedMessages(native)], estimate, valid: route.valid,
       }, owner)
     }
 
-    const latest = await currentSession(sessionID, owner)
-    const final = measure(readPolicy(latest))
-    const pending = recordRequest(state, native, final.units, final.projection.key)
+    const final = measure(readPolicy(await recheck()))
+    if (final.budget.tokens > limits.threshold)
+      throw new Error("Final context exceeds the checked request budget; reduce the context and retry")
+    const pending = recordRequest(state, native, final.units, final.projection.key, prefix)
     await persist(sessionID, owner, () => store.saveBudget(sessionID, pending))
     if (!helper) await persist(sessionID, owner, () => store.saveCapture(capture(event, final, limits)))
     owner.check()

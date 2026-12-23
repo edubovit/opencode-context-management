@@ -15,6 +15,9 @@ export type Block = {
   pruning?: PruningLayer[]
   subturn?: { originID: string }
   segments?: Block[]
+  // Projected inspector rows carry only the top restoration targets. The
+  // server owns the actual pruning stacks, including those of merged leaves.
+  restorePruning?: { operationID: string; sourceIDs: string[] }[]
 }
 
 export type PruningLayer = {

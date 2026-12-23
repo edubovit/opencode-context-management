@@ -1,4 +1,4 @@
-import { activeMessages, hash, historyHash, project, type Envelope, type Policy } from "./context.ts"
+import { activeMessages, hash, historyHash, project, type Envelope, type Observer, type Policy } from "./context.ts"
 import { retainPolicy } from "./retention.ts"
 import { legacyAutomationSource } from "./history.ts"
 
@@ -10,13 +10,13 @@ function matches(source: NonNullable<Policy["sources"]>[number], message: Envelo
   return source.user === (candidate.info.role === "user") && source.hash === historyHash([candidate])
 }
 
-export function rememberPolicy(raw: Envelope[], policy: Policy): Policy {
+export function rememberPolicy(raw: Envelope[], policy: Policy, validate?: Observer): Policy {
   const active = activeMessages(raw)
   if (policy.sources?.some((source) => source.created === undefined) && policy.sources.some((source, index) => {
     const message = active[index]
     return !message || !matches(source, message)
   })) throw new Error("Saved source history changed; cannot recover missing timestamps")
-  project(active, policy)
+  project(active, policy, validate)
   const selected = new Set(references(policy))
   const end = active.findLastIndex((message) => selected.has(message.info.id))
   const { sources: _sources, ...saved } = policy

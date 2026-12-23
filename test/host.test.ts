@@ -353,3 +353,16 @@ test("native admission rejects a same-revision ledger replacement before authori
   assert.equal(update.mock.callCount(), 0)
   assert.deepEqual(readPolicy(session), replacement)
 })
+
+test("the proposed prefix must match even if both native checks already see the new epoch", async t => {
+  const mock = mockContext()
+  const adapter = pluginHost(mock.context)
+  t.after(() => adapter.close())
+  const session = mock.sessions.get("ses_native")!
+  const stale = emptyPolicy(session.id)
+  session.metadata = { [KEY]: { ...stale, epoch: "replacement" } }
+  const update = t.mock.method(mock.context.session, "update")
+  await assert.rejects(adapter.host.update(session.id, { [KEY]: stale }, { revision: 0, fingerprint: historyHash([]) }), /policy changed/)
+  assert.equal(update.mock.callCount(), 0)
+  assert.equal(readPolicy(session).epoch, "replacement")
+})

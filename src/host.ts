@@ -33,6 +33,9 @@ export function pluginHost(ctx: PluginContext) {
   return {
     host,
     nativeSession: sessions.nativeSession,
+    metadataSession: sessions.metadataSession,
+    requestSession: sessions.requestSession,
+    recheck: sessions.recheck,
     owns: helpers.owns,
     dispatchHelper: helpers.dispatchHelper,
     moved: helpers.moved,

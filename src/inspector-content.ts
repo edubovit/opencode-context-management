@@ -39,7 +39,11 @@ export function createInspectorContent(session: ReturnType<typeof createInspecto
   const shortSize = (value: number) => `${unit() === "tokens" ? "≈" : ""}${compactCount(value)}`
   const basis = () => loaded()?.tokenizer ?? FALLBACK_BASIS
   const rule = () => loaded()?.pruneRule ?? bindPruneRule(config.prune, basis())
-  const sourceTurns = createMemo(() => turnIndex(activeMessages(loaded()?.raw ?? [], loaded()?.session.revert)))
+  const sourceTurns = createMemo(() => {
+    const data = loaded()
+    if (!data) return new Map<string, number>()
+    return "raw" in data ? turnIndex(activeMessages(data.raw, data.session.revert)) : new Map(data.sourceTurns)
+  })
   const labels = createMemo(() => {
     const siblings = new Map<string, number>()
     return blocks().map(block => {

@@ -18,6 +18,7 @@ export { perTurnRange } from "./auto-plan.ts"
 export type RequestOwner = { busySince?: number; check(): void; release(): void }
 type PendingRequest = RequestOwner & { endedAt?: number }
 type RequestBudget = {
+  session?: Session
   model: ModelChoice
   effectiveModel?: Model | null
   protectedIDs: string[]
@@ -179,11 +180,13 @@ export class Autocompaction implements AutoControl {
     const user = messages.findLast((message) => message.info.role === "user")?.info
     const sessionID = user?.sessionID ?? messages[0]?.info.sessionID
     if (!sessionID || (user && [AGENT, EDIT_AGENT, "title", "summary", "compaction"].includes(user.agent))) return
-    const incomingFingerprint = historyHash(messages)
+    // The primary hook supplies both values, so its estimate is synchronous.
+    // Other callers may expose mutable history across the first await.
+    const entered = input?.session && input.effectiveModel ? undefined : historyHash(messages)
     const owner = request ?? this.beginRequest(sessionID)
     let gate: Gate | undefined
     try {
-      const session = await this.host.session(sessionID)
+      const session = input?.session ?? await this.host.session(sessionID)
       if (!("busySince" in owner)) owner.busySince = session.time.busy
       owner.check()
       if (session.metadata?.context_manager_job) return
@@ -202,6 +205,7 @@ export class Autocompaction implements AutoControl {
       const tokens = tokensOf(estimate)
       if (tokens <= budget.threshold) return
       if (!user || user.role !== "user") throw new Error("Context exceeds the budget but has no USER turn to protect. Reduce the synthetic input through its owner or use a fresh session.")
+      const incomingFingerprint = entered ?? historyHash(messages)
       const raw = await this.host.messages(sessionID)
       owner.check()
       const fingerprint = historyHash(raw)
@@ -409,8 +413,7 @@ export class Autocompaction implements AutoControl {
     if (this.closed) throw new Error("Context manager has been unloaded")
     const phase = gate?.pause.phase
     if (!gate?.active && !await this.host.idle(sessionID)) throw new Error("Main session is running; no live suspension permits editing")
-    const session = await this.host.session(sessionID)
-    const raw = await this.host.messages(sessionID)
+    const [session, raw] = await Promise.all([this.host.session(sessionID), this.host.messages(sessionID)])
     const before = readPolicy(session)
     const fingerprint = historyHash(raw)
     if (before.revision !== expected.revision || fingerprint !== expected.fingerprint) throw new Error("Session or policy changed before maintenance commit")
